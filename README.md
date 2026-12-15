@@ -49,6 +49,12 @@
 
 This toolkit serves as the foundation for [PKScreener](https://github.com/pkjmesra/PKScreener), [PKBrokers](https://github.com/pkjmesra/PKBrokers), and [PKNSETools](https://github.com/pkjmesra/PKNSETools).
 
+### Role in the project ecosystem
+
+PKDevTools is the shared infrastructure layer, not a scanner or broker client. PKScreener uses its logging, console output, configuration, dates/market-hours, caching, Telegram/GitHub, and data-provider APIs. PKBrokers uses the same helpers for authentication state, logs, tick processing, persistence, and automation. PKNSETools uses shared fetch/date/configuration helpers.
+
+`PKDataProvider` optionally connects to PKBrokers' in-memory candle store for live data. When that integration is unavailable or has no matching data, it can read local and GitHub-hosted pickle caches. PKDevTools does not require PKBrokers or PKNSETools to be installed for its general-purpose utilities.
+
 ---
 
 ## Installation
@@ -736,6 +742,8 @@ pytest --cov=PKDevTools test/
 # Run specific test file
 pytest test/DBManager_test.py
 ```
+
+The checked-in tests are in `test/`; use `requirements-dev.txt` for the project and test dependencies. The repository currently has a PyPI build/publish workflow (`.github/workflows/w2-workflow-python-publish.yml`), rather than a separate pull-request test/lint workflow, so run the test and lint commands locally before proposing a change.
 
 ### Code Style
 
