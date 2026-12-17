@@ -188,7 +188,7 @@ class PKNotificationService(SingletonMixin, metaclass=SingletonType):
                         if result.get('validationMessages'):
                             for msg in result['validationMessages']:
                                 if "subscriber.py" in os.environ.get("PK_DEBUG_FILES",""):
-                                    default_logger().warning(f"GA4 Validation: {msg.get('description', msg)}")
+                                    default_logger().debug(f"GA4 Validation: {msg.get('description', msg)}")
                         else:
                             # No validation errors, send to real endpoint
                             GA_ENDPOINT = f"https://www.google-analytics.com/mp/collect?measurement_id={MEASUREMENT_ID}&api_secret={API_SECRET}"
@@ -198,7 +198,7 @@ class PKNotificationService(SingletonMixin, metaclass=SingletonType):
                             default_logger().debug(f"GA4 Event '{event_name}' sent successfully")
                     else:
                         if "subscriber.py" in os.environ.get("PK_DEBUG_FILES",""):
-                            default_logger().warning(f"GA4 Error: {debug_response.status_code} - {debug_response.text}")
+                            default_logger().debug(f"GA4 Error: {debug_response.status_code} - {debug_response.text}")
                         
                 except Exception as e:
                     if "subscriber.py" in os.environ.get("PK_DEBUG_FILES",""):
@@ -252,7 +252,7 @@ class PKNotificationService(SingletonMixin, metaclass=SingletonType):
                     )
             except Exception as e:
                 if "subscriber.py" in os.environ.get("PK_DEBUG_FILES",""):
-                    default_logger().error(f"Error encountered in notification service: {e}")
+                    default_logger().debug(f"Error encountered in notification service: {e}")
                 send_message(
                     message=f"Error encountered:\n{e}",
                     userID=DEV_CHANNEL_ID,

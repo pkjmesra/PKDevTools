@@ -39,7 +39,7 @@ class PKEnvironment(metaclass=SingletonType):
 
         if not retry and (not self._allSecrets or not any(self._allSecrets.values())):
             # If no secrets found, try loading from .env as fallback
-            default_logger().warning(f".env.dev file not found. Searching...")
+            default_logger().debug(f".env.dev file not found. Searching...")
             file_path=find_dotenv(filename=".env.dev")
             if file_path:
                 # default_logger().info(f".env.dev file found at {file_path}.")
@@ -73,7 +73,7 @@ class PKEnvironment(metaclass=SingletonType):
         """
         if name in self._allSecrets:
             return self._allSecrets[name]
-        default_logger().warning(f"Accessing undefined environment variable '{name}', returning empty string")
+        default_logger().debug(f"Accessing undefined environment variable '{name}', returning empty string")
         return "0"
 
     @property
