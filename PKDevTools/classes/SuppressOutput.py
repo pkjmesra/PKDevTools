@@ -27,6 +27,21 @@ import os
 import sys
 
 
+_devnull = None
+
+
+def _get_devnull():
+    """Return a process-wide, lazily opened handle to os.devnull.
+
+    SuppressOutput is entered a couple of times per stock during a scan;
+    opening and closing /dev/null each time was a measurable cost.
+    """
+    global _devnull
+    if _devnull is None or _devnull.closed:
+        _devnull = open(os.devnull, "w")
+    return _devnull
+
+
 class SuppressOutput:
     def __init__(self, suppress_stdout=False, suppress_stderr=False):
         self.suppress_stdout = suppress_stdout
@@ -36,7 +51,9 @@ class SuppressOutput:
         self.openfd = None
 
     def __enter__(self):
-        devnull = open(os.devnull, "w")
+        if not (self.suppress_stdout or self.suppress_stderr):
+            return
+        devnull = _get_devnull()
         if self.suppress_stdout:
             self._stdout = sys.stdout
             sys.stdout = devnull
@@ -50,4 +67,4 @@ class SuppressOutput:
             sys.stdout = self._stdout
         if self.suppress_stderr:
             sys.stderr = self._stderr
-        self.openfd.close()
+        # The devnull handle is shared and intentionally left open.
