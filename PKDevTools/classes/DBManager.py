@@ -451,21 +451,33 @@ class PKUser:
 
 
 class SubscriptionPlan:
-    """Alert subscription layers a user can choose for a scan.
+    """Alert subscription plans.
 
-    DAILY    valid for the day of purchase only; dropped by the daily reset.
-    WEEKLY   valid for 7 days including the day of purchase.
-    MONTHLY  valid for 30 days including the day of purchase.
-    CREDITS  no end date: one day's charge is taken from the balance on every trading
-             day, and the subscription lapses when the balance can no longer pay for it.
+    Per scan:
+    DAILY     one scan, valid for the day of purchase only; dropped by the daily reset.
+    CREDITS   one scan, no end date: one day's charge is taken from the balance on every
+              trading day, and the subscription lapses when the balance can no longer pay.
+
+    All scans (stored under the pseudo scan id ``ALL_SCANS``; every alert the monitor sends):
+    ALL_1D / ALL_1W / ALL_1M / ALL_6M / ALL_1Y  valid for 1 / 7 / 30 / 182 / 365 days
+              including the day of purchase; kept by the daily reset until their last day.
     """
 
     DAILY = "DAILY"
-    WEEKLY = "WEEKLY"
-    MONTHLY = "MONTHLY"
     CREDITS = "CREDITS"
-    ALL = (DAILY, WEEKLY, MONTHLY, CREDITS)
-    VALIDITY_DAYS = {DAILY: 1, WEEKLY: 7, MONTHLY: 30}
+    ALL_1D = "ALL_1D"
+    ALL_1W = "ALL_1W"
+    ALL_1M = "ALL_1M"
+    ALL_6M = "ALL_6M"
+    ALL_1Y = "ALL_1Y"
+    ALL_SCANS_PLANS = (ALL_1D, ALL_1W, ALL_1M, ALL_6M, ALL_1Y)
+    ALL = (DAILY, CREDITS) + ALL_SCANS_PLANS  # every valid plan name
+    ALL_SCANS = "ALL"  # the scan id all-scans plans are stored under
+    VALIDITY_DAYS = {DAILY: 1, ALL_1D: 1, ALL_1W: 7, ALL_1M: 30, ALL_6M: 182, ALL_1Y: 365}
+
+    @staticmethod
+    def isAllScansPlan(plan):
+        return str(plan).upper() in SubscriptionPlan.ALL_SCANS_PLANS
 
     @staticmethod
     def validUntil(plan, today=None):
@@ -1473,6 +1485,8 @@ class DBManager:
         """
         plan = str(plan).upper()
         scanId = str(scanId).strip().upper()
+        if SubscriptionPlan.isAllScansPlan(plan):
+            scanId = SubscriptionPlan.ALL_SCANS
         if plan not in SubscriptionPlan.ALL or not scanId:
             return "ERROR", 0
         today = today or PKDateUtilities.YmdStringFromDate()
@@ -1492,6 +1506,13 @@ class DBManager:
                 (userID, scanId)).fetchone()
             if scanId in jobs or standing is not None:
                 return "ALREADY_SUBSCRIBED", balance
+            if scanId != SubscriptionPlan.ALL_SCANS:
+                # An active all-scans plan already covers this scan: never charge for it again.
+                allPlan = cursor.execute(
+                    "SELECT 1 FROM standingsubscriptions WHERE userId = ? AND scannerId = ? AND validUntil >= ?",
+                    (userID, SubscriptionPlan.ALL_SCANS, today)).fetchone()
+                if allPlan is not None:
+                    return "ALREADY_SUBSCRIBED", balance
             if row is None or balance < charge:
                 return "INSUFFICIENT_BALANCE", balance
             charged = cursor.execute(
@@ -1583,7 +1604,7 @@ class DBManager:
     def restoreStandingSubscriptions(self, today=None, charge=True):
         """Rebuild the "active today" view from the standing subscriptions.
 
-        Idempotent. Term plans (DAILY/WEEKLY/MONTHLY) are kept while ``validUntil >= today``
+        Idempotent. Term plans (DAILY and the ALL_* packages) are kept while ``validUntil >= today``
         and dropped after. CREDITS subscriptions are kept as long as each trading day's
         charge can be paid from the balance: with ``charge=True`` (market open) one day is
         charged once per day and the scan is restored, or the subscription lapses if the

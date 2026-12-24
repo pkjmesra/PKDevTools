@@ -283,9 +283,9 @@ db.subscribeScannerForUser(userID=12345, scannerIDs="X:12:9,X:12:31")
 subscriptions = db.getSubscribedScannersByUser(userID=12345)
 
 # Alert plans: charge + register + record the plan in one transaction
-status, balance = db.subscribeToScan(12345, "X_12_23", charge=465, plan="MONTHLY")  # DAILY|WEEKLY|MONTHLY|CREDITS
+status, balance = db.subscribeToScan(12345, "X_12_23", charge=465, plan="ALL_1M")  # DAILY|CREDITS (one scan) or ALL_1D|ALL_1W|ALL_1M|ALL_6M|ALL_1Y (all scans, stored as scan "ALL")
 db.standingSubscriptions(12345)                    # active multi-day plans
-db.resetScannerJobs()                              # daily reset; keeps unexpired WEEKLY/MONTHLY plans
+db.resetScannerJobs()                              # daily reset; keeps unexpired ALL_* packages
 db.restoreStandingSubscriptions(charge=True)       # at market open: re-enable plans, charge CREDITS one day, lapse/expire
 
 # Own SQLite instead of Turso: PK_DB_PROVIDER=sqlite (file: PK_SQLITE_PATH, default results/Data/pkscreener_data.db).

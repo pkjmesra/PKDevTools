@@ -250,12 +250,12 @@ def test_own_sqlite_full_subscription_flow_and_restart(own_db, path, monkeypatch
     mgr, pushes = own_db
     mgr.topUpAlertSubscriptionBalance(5, 1000)
     n = len(pushes)
-    status, bal = mgr.subscribeToScan(5, "X_12_23", 465, "MONTHLY")
+    status, bal = mgr.subscribeToScan(5, "X_12_23", 465, "ALL_1M")
     assert (status, bal) == ("SUBSCRIBED", 535) and len(pushes) > n  # transactional commit also queues a push
     mgr.resetScannerJobs()
     mgr.close()
     again = DBManager()  # a restart: same file
     try:
-        assert "X_12_23" in again.alertsForUser(5).scannerJobs  # monthly plan survived reset + restart
+        assert "ALL" in again.alertsForUser(5).scannerJobs  # monthly package survived reset + restart
     finally:
         again.close()

@@ -62,8 +62,11 @@ def active_view(db):
 
 def test_plan_validity():
     assert SubscriptionPlan.validUntil("DAILY", "2027-01-10") == "2027-01-10"
-    assert SubscriptionPlan.validUntil("WEEKLY", "2027-01-10") == "2027-01-16"
-    assert SubscriptionPlan.validUntil("monthly", "2027-01-10") == "2027-02-08"  # 30 days incl. today
+    assert SubscriptionPlan.validUntil("ALL_1D", "2027-01-10") == "2027-01-10"
+    assert SubscriptionPlan.validUntil("ALL_1W", "2027-01-10") == "2027-01-16"
+    assert SubscriptionPlan.validUntil("all_1m", "2027-01-10") == "2027-02-08"  # 30 days incl. today
+    assert SubscriptionPlan.validUntil("ALL_6M", "2027-01-10") == "2027-07-10"  # 182 days
+    assert SubscriptionPlan.validUntil("ALL_1Y", "2027-01-10") == "2028-01-09"  # 365 days
     assert SubscriptionPlan.validUntil("CREDITS", "2027-01-10") == ""
 
 
@@ -72,19 +75,20 @@ def test_plan_validity():
 @pytest.mark.parametrize("plan", SubscriptionPlan.ALL)
 def test_subscribe_charges_registers_and_remembers_the_plan(db, plan):
     fund(db, 1, 500)
+    scan = SubscriptionPlan.ALL_SCANS if SubscriptionPlan.isAllScansPlan(plan) else "X_12_23"
     assert db.subscribeToScan(1, "x_12_23", 100, plan) == ("SUBSCRIBED", 400)
     assert balance(db, 1) == 400
-    assert db.alertsForUser(1).scannerJobs == ["X_12_23"]
-    assert db.usersForScannerJobId("X_12_23") == ["1"]
+    assert db.alertsForUser(1).scannerJobs == [scan]  # all-scans plans are stored under "ALL"
+    assert db.usersForScannerJobId(scan) == ["1"]
     (sub,) = db.standingSubscriptions(1)
-    assert (sub["scannerId"], sub["plan"], sub["price"]) == ("X_12_23", plan, 100)
+    assert (sub["scannerId"], sub["plan"], sub["price"]) == (scan, plan, 100)
     assert sub["validUntil"] == SubscriptionPlan.validUntil(plan, ymd())
 
 
 @pytest.mark.parametrize("have", [0, 99.5])
 def test_insufficient_balance_changes_nothing(db, have):
     fund(db, 1, have)
-    assert db.subscribeToScan(1, "X_12_23", 100, "MONTHLY")[0] == "INSUFFICIENT_BALANCE"
+    assert db.subscribeToScan(1, "X_12_23", 100, "ALL_1M")[0] == "INSUFFICIENT_BALANCE"
     assert balance(db, 1) == have
     assert db.usersForScannerJobId("X_12_23") == []
     assert db.standingSubscriptions() == []
@@ -103,10 +107,25 @@ def test_invalid_plan_or_scan_is_rejected_without_charge(db):
 
 def test_second_subscription_to_same_scan_is_not_charged_again(db):
     fund(db, 1, 500)
-    db.subscribeToScan(1, "X_12_23", 100, "WEEKLY")
-    assert db.subscribeToScan(1, "X_12_23", 100, "MONTHLY") == ("ALREADY_SUBSCRIBED", 400)
+    db.subscribeToScan(1, "X_12_23", 100, "DAILY")
+    assert db.subscribeToScan(1, "X_12_23", 100, "CREDITS") == ("ALREADY_SUBSCRIBED", 400)
     assert balance(db, 1) == 400
-    assert db.standingSubscriptions(1)[0]["plan"] == "WEEKLY"
+    assert db.standingSubscriptions(1)[0]["plan"] == "DAILY"
+
+
+def test_all_scans_plan_is_not_bought_twice_and_blocks_single_scan_charges(db):
+    fund(db, 1, 5000)
+    assert db.subscribeToScan(1, "ignored", 600, "ALL_1W") == ("SUBSCRIBED", 4400)
+    assert db.subscribeToScan(1, "ignored", 2000, "ALL_1M") == ("ALREADY_SUBSCRIBED", 4400)
+    # a single scan is already covered: no second charge
+    assert db.subscribeToScan(1, "X_12_23", 31, "DAILY") == ("ALREADY_SUBSCRIBED", 4400)
+    assert balance(db, 1) == 4400
+
+
+def test_expired_all_scans_plan_does_not_block_a_single_scan(db):
+    fund(db, 1, 5000)
+    db.subscribeToScan(1, "x", 600, "ALL_1W", today=ymd(-30))
+    assert db.subscribeToScan(1, "X_12_23", 31, "DAILY") == ("SUBSCRIBED", 4369)
 
 
 def test_failure_halfway_rolls_the_charge_back(db, conn):
@@ -128,64 +147,72 @@ def test_users_share_a_scan_without_duplicates(db):
 
 # ---------- the daily reset ----------
 
-def test_reset_drops_daily_but_keeps_weekly_and_monthly(db):
+def test_reset_drops_daily_and_one_day_packages_but_keeps_longer_packages(db):
     fund(db, 1, 1000)
+    fund(db, 2, 1000)
+    fund(db, 3, 1000)
     db.subscribeToScan(1, "X_DAILY", 10, "DAILY")
-    db.subscribeToScan(1, "X_WEEKLY", 10, "WEEKLY")
-    db.subscribeToScan(1, "X_MONTHLY", 10, "MONTHLY")
+    db.subscribeToScan(2, "x", 10, "ALL_1D")
+    db.subscribeToScan(3, "x", 10, "ALL_1W")
     assert db.resetScannerJobs() is True
-    assert active_view(db) == {"X_WEEKLY": ["1"], "X_MONTHLY": ["1"]}
-    assert sorted(db.alertsForUser(1).scannerJobs) == ["", "X_MONTHLY", "X_WEEKLY"] or \
-        sorted(db.alertsForUser(1).scannerJobs) == ["X_MONTHLY", "X_WEEKLY"]
-    assert {s["scannerId"] for s in db.standingSubscriptions(1)} == {"X_WEEKLY", "X_MONTHLY"}
-    assert balance(db, 1) == 970  # the reset never charges
+    assert active_view(db) == {"ALL": ["3"]}
+    assert [s["plan"] for s in db.standingSubscriptions()] == ["ALL_1W"]
+    assert balance(db, 3) == 990  # the reset never charges
 
 
 def test_reset_is_repeatable(db):
     fund(db, 1, 1000)
-    db.subscribeToScan(1, "X_MONTHLY", 10, "MONTHLY")
+    db.subscribeToScan(1, "x", 10, "ALL_1M")
     db.resetScannerJobs()
     db.resetScannerJobs()
-    assert active_view(db) == {"X_MONTHLY": ["1"]}
-    assert db.alertsForUser(1).scannerJobs.count("X_MONTHLY") == 1
+    assert active_view(db) == {"ALL": ["1"]}
+    assert db.alertsForUser(1).scannerJobs.count("ALL") == 1
 
 
 def test_monthly_plan_lasts_exactly_thirty_days(db):
     fund(db, 1, 1000)
     start = ymd()
-    db.subscribeToScan(1, "X_MONTHLY", 10, "MONTHLY", today=start)
+    db.subscribeToScan(1, "x", 10, "ALL_1M", today=start)
     last_day = ymd(29)
     db.resetScannerJobs()  # clear the view; then simulate the open on the last valid day
-    assert db.restoreStandingSubscriptions(today=last_day)["restored"] == [(1, "X_MONTHLY")]
+    assert db.restoreStandingSubscriptions(today=last_day)["restored"] == [(1, "ALL")]
     out = db.restoreStandingSubscriptions(today=ymd(30))
-    assert out["expired"] == [(1, "X_MONTHLY")]
+    assert out["expired"] == [(1, "ALL")]
     assert db.standingSubscriptions(1) == []
-    assert db.usersForScannerJobId("X_MONTHLY") == []
+    assert db.usersForScannerJobId("ALL") == []
 
 
 def test_weekly_plan_expires_after_seven_days(db):
     fund(db, 1, 1000)
-    db.subscribeToScan(1, "X_WEEKLY", 10, "WEEKLY", today=ymd())
-    assert db.restoreStandingSubscriptions(today=ymd(6))["restored"] == [(1, "X_WEEKLY")]
-    assert db.restoreStandingSubscriptions(today=ymd(7))["expired"] == [(1, "X_WEEKLY")]
+    db.subscribeToScan(1, "x", 10, "ALL_1W", today=ymd())
+    assert db.restoreStandingSubscriptions(today=ymd(6))["restored"] == [(1, "ALL")]
+    assert db.restoreStandingSubscriptions(today=ymd(7))["expired"] == [(1, "ALL")]
+
+
+def test_long_packages_last_their_full_term(db):
+    fund(db, 1, 99999)
+    db.subscribeToScan(1, "x", 1, "ALL_1Y", today=ymd())
+    assert db.restoreStandingSubscriptions(today=ymd(364))["restored"] == [(1, "ALL")]
+    assert db.restoreStandingSubscriptions(today=ymd(365))["expired"] == [(1, "ALL")]
 
 
 def test_cancelled_scan_is_not_restored_by_the_reset(db):
     fund(db, 1, 1000)
-    db.subscribeToScan(1, "X_MONTHLY", 10, "MONTHLY")
-    assert db.removeScannerJob(1, "X_MONTHLY") is True
+    db.subscribeToScan(1, "x", 10, "ALL_1M")
+    assert db.removeScannerJob(1, "ALL") is True
     db.resetScannerJobs()
     assert active_view(db) == {}
     assert db.standingSubscriptions(1) == []
 
 
-def test_cancel_of_one_scan_keeps_the_others(db):
+def test_cancel_for_one_user_keeps_the_others(db):
     fund(db, 1, 1000)
-    db.subscribeToScan(1, "X_A", 10, "MONTHLY")
-    db.subscribeToScan(1, "X_B", 10, "MONTHLY")
-    db.removeScannerJob(1, "X_A")
+    fund(db, 2, 1000)
+    db.subscribeToScan(1, "x", 10, "ALL_1M")
+    db.subscribeToScan(2, "x", 10, "ALL_1M")
+    db.removeScannerJob(1, "ALL")
     db.resetScannerJobs()
-    assert active_view(db) == {"X_B": ["1"]}
+    assert active_view(db) == {"ALL": ["2"]}
 
 
 # ---------- credits: subscribed for as long as the balance lasts ----------
