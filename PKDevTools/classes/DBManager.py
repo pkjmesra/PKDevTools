@@ -339,7 +339,7 @@ class PKScannerJob:
         for user in str(row[1]).split(";"):
             scanner.userIds.append(user)
         if len(scanner.userIds) > 0:
-            scanner.userIds = list(set(scanner.userIds))
+            scanner.userIds = list(dict.fromkeys(scanner.userIds))
         return scanner
 
 
@@ -446,8 +446,36 @@ class PKUser:
         for job in str(row[2]).split(";"):
             user.scannerJobs.append(str(job).upper())
         if len(user.scannerJobs) > 0:
-            user.scannerJobs = list(set(user.scannerJobs))
+            user.scannerJobs = list(dict.fromkeys(user.scannerJobs))
         return user
+
+
+class SubscriptionPlan:
+    """Alert subscription layers a user can choose for a scan.
+
+    DAILY    valid for the day of purchase only; dropped by the daily reset.
+    WEEKLY   valid for 7 days including the day of purchase.
+    MONTHLY  valid for 30 days including the day of purchase.
+    CREDITS  no end date: one day's charge is taken from the balance on every trading
+             day, and the subscription lapses when the balance can no longer pay for it.
+    """
+
+    DAILY = "DAILY"
+    WEEKLY = "WEEKLY"
+    MONTHLY = "MONTHLY"
+    CREDITS = "CREDITS"
+    ALL = (DAILY, WEEKLY, MONTHLY, CREDITS)
+    VALIDITY_DAYS = {DAILY: 1, WEEKLY: 7, MONTHLY: 30}
+
+    @staticmethod
+    def validUntil(plan, today=None):
+        """Last day (YYYY-MM-DD, inclusive) a plan bought on ``today`` is valid; '' = no end date."""
+        days = SubscriptionPlan.VALIDITY_DAYS.get(str(plan).upper())
+        if days is None:
+            return ""
+        today = today or PKDateUtilities.YmdStringFromDate()
+        return PKDateUtilities.YmdStringFromDate(
+            PKDateUtilities.dateFromYmdString(today), n=days - 1)
 
 
 class DBManager:
@@ -463,7 +491,13 @@ class DBManager:
         self.url = None
         self.token = None
         self.conn = None
-        
+        self.sqliteSync = None
+        self.sqlitePath = None
+
+        if DBManager.provider() == DBManager.PROVIDER_SQLITE:
+            self._initOwnSqlite()
+            return
+
         try:
             # First check if libsql is importable
             import libsql
@@ -485,6 +519,67 @@ class DBManager:
             print(f"Could not init library: {e}")
             default_logger().debug(e, exc_info=True)
             self.libsql_available = False
+
+    sqliteSync = None  # class-level defaults: subclasses/tests may skip __init__
+    sqlitePath = None
+    PROVIDER_TURSO = "turso"
+    PROVIDER_SQLITE = "sqlite"
+
+    @staticmethod
+    def provider():
+        """
+        Which database backs users/subscriptions: ``turso`` (default, remote libsql) or
+        ``sqlite`` (our own SQLite file, synced with the actions-data-download branch).
+        Chosen with the PK_DB_PROVIDER environment variable (PKScreener sets it from the
+        ``dbProvider`` ini setting unless the variable is already set).
+        """
+        value = str(os.environ.get("PK_DB_PROVIDER", "turso")).strip().lower()
+        return DBManager.PROVIDER_SQLITE if value == DBManager.PROVIDER_SQLITE else DBManager.PROVIDER_TURSO
+
+    _SQLITE_SCHEMA = (
+        """CREATE TABLE IF NOT EXISTS users(
+               userid INTEGER PRIMARY KEY, username TEXT, name TEXT, email TEXT, mobile TEXT,
+               otpvaliduntil TEXT, totptoken TEXT, subscriptionmodel TEXT, lastotp TEXT)""",
+        """CREATE TABLE IF NOT EXISTS alertsubscriptions(
+               userId INTEGER PRIMARY KEY, balance REAL DEFAULT 0, scannerJobs TEXT DEFAULT '')""",
+        """CREATE TABLE IF NOT EXISTS scannerjobs(scannerId TEXT PRIMARY KEY, users TEXT DEFAULT '')""",
+        """CREATE TABLE IF NOT EXISTS alertssummary(userId INTEGER, scannerId TEXT, timestamp TEXT)""",
+    )
+
+    def _initOwnSqlite(self):
+        """Use our own SQLite file: download it from GitHub if missing, create the schema, keep it pushed."""
+        from PKDevTools.classes.SqliteGitHubSync import SqliteGitHubSync
+        self.libsql_available = False
+        self.sqlitePath = os.environ.get("PK_SQLITE_PATH") or os.path.join(
+            Archiver.get_user_data_dir(), "pkscreener_data.db")
+        self.sqliteSync = SqliteGitHubSync(self.sqlitePath)
+        try:
+            self.sqliteSync.download()  # only if the local file does not exist
+            conn = self.connection()
+            for ddl in DBManager._SQLITE_SCHEMA:
+                conn.execute(ddl)
+            conn.commit()
+            self._afterCommit()
+            self.sqliteSync.installShutdownHooks()
+        except Exception as e:  # pragma: no cover
+            print(f"Could not initialise own SQLite database: {e}")
+            default_logger().debug(e, exc_info=True)
+
+    def _afterCommit(self):
+        """Called after every committed transaction: with our own SQLite, queue an upload."""
+        if self.sqliteSync is not None:
+            self.sqliteSync.schedulePush()
+
+    def close(self):
+        """Flush any pending upload (own SQLite) and close the connection. Safe to call twice."""
+        try:
+            if self.sqliteSync is not None:
+                self.sqliteSync.flush()
+            if self.sqlitePath and self.conn is not None:
+                self.conn.close()
+                self.conn = None
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
 
     def shouldSkipLoading(self):
         """Check if libsql is available for database operations.
@@ -509,9 +604,12 @@ class DBManager:
             libsql.Connection: An active database connection object.
         """
         try:
+            if self.sqlitePath:
+                if self.conn is None:  # one shared connection, so every commit is ours to observe
+                    self.conn = sqlite3.connect(self.sqlitePath, check_same_thread=False, timeout=30)
+                return self.conn
             if not self.libsql_available:
                 # Use local SQLite instead
-                import sqlite3
                 db_path = os.path.join(Archiver.get_user_data_dir(), "local_cache.db")
                 self.conn = sqlite3.connect(db_path)
                 return self.conn
@@ -559,6 +657,7 @@ class DBManager:
                 result = cursor.execute(query)
             if commit:
                 conn.commit()  # Explicit commit for writes
+                self._afterCommit()
             return result
 
         except Exception as e:
@@ -1196,6 +1295,16 @@ class DBManager:
             print(f"Could not deleteScannerJobs \n{e}")
             default_logger().debug(e, exc_info=True)
 
+        if success1 and success2:
+            # Subscriptions that run beyond one day (weekly, monthly, credits) survive the reset:
+            # rebuild the view for the next day from what users chose.
+            try:
+                self.restoreStandingSubscriptions(
+                    today=PKDateUtilities.YmdStringFromDate(n=1), charge=False)
+            except Exception as e:  # pragma: no cover
+                print(f"Could not restore standing subscriptions \n{e}")
+                default_logger().debug(e, exc_info=True)
+
         return success1 and success2
 
     def removeScannerJob(self, userID, scanId):
@@ -1209,6 +1318,14 @@ class DBManager:
             bool: True if all steps completed successfully
         """
         success = False
+        try:
+            # A cancelled scan must not be restored by the next daily reset.
+            if self.ensureSubscriptionSchema():
+                self.execute_query(
+                    "DELETE FROM standingsubscriptions WHERE userId = ? AND scannerId = ?",
+                    (userID, str(scanId).upper()), commit=True)
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
         try:
             # Step 1: Remove job from user's alertsubscriptions table
             query_alertsubscriptions = """
@@ -1282,6 +1399,227 @@ class DBManager:
             default_logger().debug(e, exc_info=True)
         return success
 
+    # ------------------------------------------------------------------
+    # Standing (multi-day) alert subscriptions
+    #
+    # ``alertsubscriptions.scannerJobs`` / ``scannerjobs.users`` stay the "active today" view that
+    # alert delivery reads. ``standingsubscriptions`` remembers WHAT each user chose and until
+    # when, so the daily reset can rebuild the view instead of wiping it.
+    # ------------------------------------------------------------------
+    _schemaReadyFor = set()  # databases (remote url or 'local') already known to have the table
+
+    def ensureSubscriptionSchema(self):
+        """Create the standing subscriptions table if it is missing (never alters existing tables)."""
+        key = str(self.url or "local")
+        if key in DBManager._schemaReadyFor:
+            return True
+        try:
+            self.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS standingsubscriptions (
+                    userId INTEGER NOT NULL,
+                    scannerId TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    validUntil TEXT DEFAULT '',
+                    lastChargedOn TEXT DEFAULT '',
+                    price REAL DEFAULT 0,
+                    createdOn TEXT DEFAULT '',
+                    PRIMARY KEY (userId, scannerId)
+                )
+                """,
+                commit=True,
+            )
+            DBManager._schemaReadyFor.add(key)
+        except Exception as e:  # pragma: no cover
+            print(f"Could not ensureSubscriptionSchema\n{e}")
+            default_logger().debug(e, exc_info=True)
+        return key in DBManager._schemaReadyFor
+
+    _UPSERT_SCANNER_USER = """
+        INSERT INTO scannerjobs (scannerId, users) VALUES (?, ?)
+        ON CONFLICT(scannerId) DO UPDATE SET users = CASE
+            WHEN users IS NULL OR users = '' THEN excluded.users
+            WHEN instr(';' || users || ';', ';' || excluded.users || ';') > 0 THEN users
+            ELSE users || ';' || excluded.users END
+    """
+    _ADD_JOB_TO_USER = """
+        UPDATE alertsubscriptions SET scannerJobs = CASE
+            WHEN scannerJobs IS NULL OR scannerJobs = '' THEN ?
+            WHEN instr(';' || scannerJobs || ';', ';' || ? || ';') > 0 THEN scannerJobs
+            ELSE scannerJobs || ';' || ? END
+        WHERE userId = ?
+    """
+
+    def subscribeToScan(self, userID, scanId, charge, plan=SubscriptionPlan.DAILY,
+                        today=None, chargedFor=None):
+        """Charge a user and subscribe them to a scan for a plan, atomically.
+
+        The balance check, the charge, the subscriber registration and the standing record
+        are ONE transaction, so a user can never be charged without being subscribed, be
+        subscribed without being charged, overdraw the balance, or be charged twice.
+
+        Args:
+            userID (int): Subscribing user
+            scanId (str): Scan id (stored upper case)
+            charge (float): Amount to deduct now
+            plan (str): One of SubscriptionPlan.ALL
+            today (str, optional): YYYY-MM-DD, defaults to today (IST)
+            chargedFor (str, optional): For CREDITS, the trading day this first charge pays
+                for (defaults to ``today``); renewals start the day after.
+
+        Returns:
+            tuple: (status, balance) where status is one of "SUBSCRIBED",
+            "ALREADY_SUBSCRIBED", "INSUFFICIENT_BALANCE", "ERROR".
+        """
+        plan = str(plan).upper()
+        scanId = str(scanId).strip().upper()
+        if plan not in SubscriptionPlan.ALL or not scanId:
+            return "ERROR", 0
+        today = today or PKDateUtilities.YmdStringFromDate()
+        conn = None
+        try:
+            if not self.ensureSubscriptionSchema():
+                return "ERROR", 0
+            conn = self.connection()
+            cursor = conn.cursor()
+            row = cursor.execute(
+                "SELECT balance, scannerJobs FROM alertsubscriptions WHERE userId = ?",
+                (userID,)).fetchone()
+            balance = (row[0] or 0) if row is not None else 0
+            jobs = [j.strip().upper() for j in str(row[1] or "").split(";")] if row is not None else []
+            standing = cursor.execute(
+                "SELECT 1 FROM standingsubscriptions WHERE userId = ? AND scannerId = ?",
+                (userID, scanId)).fetchone()
+            if scanId in jobs or standing is not None:
+                return "ALREADY_SUBSCRIBED", balance
+            if row is None or balance < charge:
+                return "INSUFFICIENT_BALANCE", balance
+            charged = cursor.execute(
+                "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
+                (charge, userID, charge))
+            if charged.rowcount != 1:
+                conn.rollback()
+                return "INSUFFICIENT_BALANCE", balance
+            cursor.execute(self._ADD_JOB_TO_USER, (scanId, scanId, scanId, userID))
+            cursor.execute(self._UPSERT_SCANNER_USER, (scanId, str(userID)))
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO standingsubscriptions
+                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (userID, scanId, plan, SubscriptionPlan.validUntil(plan, today),
+                 (chargedFor or today) if plan == SubscriptionPlan.CREDITS else today,
+                 charge, today))
+            conn.commit()
+            self._afterCommit()
+            return "SUBSCRIBED", balance - charge
+        except Exception as e:  # pragma: no cover
+            print(f"Could not subscribeToScan UserID: {userID}\n{e}")
+            default_logger().debug(e, exc_info=True)
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            return "ERROR", 0
+
+    def standingSubscriptions(self, userID=None):
+        """Standing subscriptions as dicts (for one user, or all users)."""
+        subs = []
+        try:
+            if not self.ensureSubscriptionSchema():
+                return subs
+            query = ("SELECT userId, scannerId, plan, validUntil, lastChargedOn, price "
+                     "FROM standingsubscriptions")
+            result = self.execute_query(
+                query + (" WHERE userId = ?" if userID is not None else ""),
+                (userID,) if userID is not None else None)
+            for row in (result.fetchall() if result else []):
+                subs.append({"userId": row[0], "scannerId": row[1], "plan": row[2],
+                             "validUntil": row[3] or "", "lastChargedOn": row[4] or "",
+                             "price": row[5] or 0})
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+        return subs
+
+    def _materialiseScan(self, userID, scanId):
+        """Add a scan to the "active today" view for a user."""
+        self.execute_query(
+            "INSERT INTO alertsubscriptions (userId, balance, scannerJobs) VALUES (?, 0, '') "
+            "ON CONFLICT(userId) DO NOTHING", (userID,), commit=True)
+        self.execute_query(self._ADD_JOB_TO_USER, (scanId, scanId, scanId, userID), commit=True)
+        self.execute_query(self._UPSERT_SCANNER_USER, (scanId, str(userID)), commit=True)
+
+    def _chargeCreditsDay(self, userID, scanId, price, day):
+        """Take one day's CREDITS charge and mark it, in one transaction. False if it cannot be paid."""
+        conn = self.connection()
+        try:
+            cursor = conn.cursor()
+            marked = cursor.execute(
+                "UPDATE standingsubscriptions SET lastChargedOn = ? "
+                "WHERE userId = ? AND scannerId = ? AND lastChargedOn != ?",
+                (day, userID, scanId, day))
+            if marked.rowcount != 1:
+                conn.rollback()
+                return False
+            paid = cursor.execute(
+                "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
+                (price, userID, price))
+            if paid.rowcount != 1:
+                conn.rollback()
+                return False
+            conn.commit()
+            self._afterCommit()
+            return True
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
+
+    def restoreStandingSubscriptions(self, today=None, charge=True):
+        """Rebuild the "active today" view from the standing subscriptions.
+
+        Idempotent. Term plans (DAILY/WEEKLY/MONTHLY) are kept while ``validUntil >= today``
+        and dropped after. CREDITS subscriptions are kept as long as each trading day's
+        charge can be paid from the balance: with ``charge=True`` (market open) one day is
+        charged once per day and the scan is restored, or the subscription lapses if the
+        balance is short; with ``charge=False`` (the daily reset) they are left dormant.
+
+        Args:
+            today (str, optional): YYYY-MM-DD the view is being built for (default today, IST)
+            charge (bool): Whether CREDITS subscriptions may be charged and restored now
+
+        Returns:
+            dict: {"restored": [(userId, scanId)], "expired": [...], "lapsed": [...]}
+        """
+        outcome = {"restored": [], "expired": [], "lapsed": []}
+        today = today or PKDateUtilities.YmdStringFromDate()
+        for sub in self.standingSubscriptions():
+            userID, scanId = sub["userId"], sub["scannerId"]
+            try:
+                if sub["plan"] == SubscriptionPlan.CREDITS:
+                    if sub["lastChargedOn"] != today:
+                        if not charge:
+                            continue  # dormant until market open
+                        if not self._chargeCreditsDay(userID, scanId, sub["price"], today):
+                            self.removeScannerJob(userID, scanId)  # also removes the standing row
+                            outcome["lapsed"].append((userID, scanId))
+                            continue
+                elif sub["validUntil"] and sub["validUntil"] < today:
+                    self.removeScannerJob(userID, scanId)
+                    outcome["expired"].append((userID, scanId))
+                    continue
+                self._materialiseScan(userID, scanId)
+                outcome["restored"].append((userID, scanId))
+            except Exception as e:  # pragma: no cover
+                print(f"Could not restore {scanId} for UserID: {userID}\n{e}")
+                default_logger().debug(e, exc_info=True)
+        return outcome
+
     def getPayingUsers(self):
         """Retrieve all users with active subscriptions or positive balance.
 
@@ -1344,6 +1682,7 @@ class DBManager:
         try:
             yield conn  # The block of code inside 'with' runs here
             conn.commit()
+            self._afterCommit()
         except Exception as e:
             if conn:
                 conn.rollback()

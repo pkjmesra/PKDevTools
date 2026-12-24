@@ -1,0 +1,261 @@
+"""Network-free tests for the own-SQLite provider and its GitHub sync (HTTP is faked)."""
+import base64
+import hashlib
+import io
+import os
+import sqlite3
+import zipfile
+from unittest.mock import MagicMock
+
+import pytest
+
+from PKDevTools.classes.DBManager import DBManager
+from PKDevTools.classes.SqliteGitHubSync import SQLITE_MAGIC, SqliteGitHubSync
+
+
+def make_db(path, rows=1, pad=0):
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE t(x)")
+    for i in range(rows):
+        # incompressible padding so a zip of the db is genuinely large in the split tests
+        c.execute("INSERT INTO t VALUES (?)", (os.urandom(pad).hex() if pad else i,))
+    c.commit()
+    c.close()
+
+
+class FakeGitHub:
+    """Just enough of raw.githubusercontent.com and the contents API, in memory."""
+
+    def __init__(self):
+        self.files = {}  # path -> bytes
+        self.puts = []
+        self.deletes = []
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        if "api.github.com" in url:
+            path = url.split("/contents/", 1)[1]
+            if path in self.files:
+                return resp(200, js={"sha": hashlib.sha1(self.files[path]).hexdigest(), "path": path})
+            prefix = path.rstrip("/") + "/"
+            entries = [{"name": f[len(prefix):], "path": f, "sha": hashlib.sha1(b).hexdigest()}
+                       for f, b in self.files.items() if f.startswith(prefix) and "/" not in f[len(prefix):]]
+            return resp(200, js=entries) if entries else resp(404)
+        path = url.split("/actions-data-download/", 1)[1]
+        return resp(200, self.files[path]) if path in self.files else resp(404)
+
+    def put(self, url, headers=None, json=None, timeout=None):
+        path = url.split("/contents/", 1)[1]
+        self.files[path] = base64.b64decode(json["content"])
+        self.puts.append((path, len(self.files[path])))
+        return resp(200)
+
+    def delete(self, url, headers=None, json=None, timeout=None):
+        path = url.split("/contents/", 1)[1]
+        self.files.pop(path, None)
+        self.deletes.append(path)
+        return resp(200)
+
+
+REMOTE = "actions-data-download/pkscreener_data.db.zip"
+
+
+def resp(status, content=b"", js=None):
+    r = MagicMock()
+    r.status_code = status
+    r.content = content
+    r.json.return_value = js if js is not None else {}
+    return r
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "pk.db")
+
+
+def count_rows(p):
+    c = sqlite3.connect(p)
+    try:
+        return c.execute("SELECT count(*) FROM t").fetchone()[0]
+    finally:
+        c.close()
+
+
+def test_push_uploads_a_zip_not_the_raw_db(path):
+    make_db(path, rows=50)
+    gh = FakeGitHub()
+    assert SqliteGitHubSync(path, token="t", session=gh).push() is True
+    assert list(gh.files) == [REMOTE]
+    blob = gh.files[REMOTE]
+    assert blob.startswith(b"PK") and not blob.startswith(SQLITE_MAGIC)
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        assert z.namelist() == ["pk.db"]
+
+
+def test_download_unzips_and_roundtrips(path, tmp_path):
+    make_db(path, rows=7)
+    gh = FakeGitHub()
+    SqliteGitHubSync(path, token="t", session=gh).push()
+    other = str(tmp_path / "other" / "pk.db")
+    assert SqliteGitHubSync(other, token="t", session=gh).download() is True
+    assert count_rows(other) == 7
+    assert SqliteGitHubSync(other, token="t", session=gh).download() is False  # local file wins
+
+
+def test_unchanged_db_is_not_reuploaded_and_changes_are(path):
+    make_db(path)
+    gh = FakeGitHub()
+    sync = SqliteGitHubSync(path, token="t", session=gh)
+    assert sync.push() is True and sync.push() is False and len(gh.puts) == 1
+    c = sqlite3.connect(path); c.execute("INSERT INTO t VALUES (99)"); c.commit(); c.close()
+    assert sync.push() is True and len(gh.puts) == 2
+
+
+def test_big_zip_is_split_into_parts_under_the_limit_and_recombined(path, tmp_path):
+    make_db(path, rows=40, pad=4000)  # ~320KB of random hex -> zip well above the tiny test limit
+    gh = FakeGitHub()
+    limit = 50_000
+    assert SqliteGitHubSync(path, token="t", session=gh, maxPartBytes=limit).push() is True
+    names = sorted(gh.files)
+    assert REMOTE not in names
+    assert f"{REMOTE}.parts.json" in names and f"{REMOTE}.001" in names and f"{REMOTE}.002" in names
+    assert all(len(b) <= limit for n, b in gh.files.items() if n != f"{REMOTE}.parts.json")
+    assert gh.puts[-1][0].endswith(".parts.json")  # manifest is written last
+    other = str(tmp_path / "o" / "pk.db")
+    assert SqliteGitHubSync(other, token="t", session=gh).download() is True
+    assert count_rows(other) == 40
+
+
+def test_switching_layout_removes_the_other_one(path):
+    make_db(path, rows=40, pad=4000)
+    gh = FakeGitHub()
+    SqliteGitHubSync(path, token="t", session=gh, maxPartBytes=50_000).push()  # parts
+    c = sqlite3.connect(path); c.execute("DELETE FROM t"); c.commit(); c.execute("VACUUM"); c.close()
+    SqliteGitHubSync(path, token="t", session=gh).push()  # small now -> single zip
+    assert list(gh.files) == [REMOTE]
+    assert any(".001" in d for d in gh.deletes) and any(d.endswith(".parts.json") for d in gh.deletes)
+
+
+def test_fewer_parts_after_shrinking_drops_the_extra_parts(path):
+    make_db(path, rows=40, pad=4000)
+    gh = FakeGitHub()
+    sync = SqliteGitHubSync(path, token="t", session=gh, maxPartBytes=50_000)
+    sync.push()
+    before = len([n for n in gh.files if ".0" in n])
+    c = sqlite3.connect(path); c.execute("DELETE FROM t WHERE rowid > 20"); c.commit(); c.execute("VACUUM"); c.close()
+    sync.push()
+    assert len([n for n in gh.files if ".0" in n]) < before
+
+
+def test_corrupt_part_is_rejected_by_checksum(path, tmp_path):
+    make_db(path, rows=40, pad=4000)
+    gh = FakeGitHub()
+    SqliteGitHubSync(path, token="t", session=gh, maxPartBytes=50_000).push()
+    gh.files[f"{REMOTE}.001"] = b"x" + gh.files[f"{REMOTE}.001"][1:]
+    other = str(tmp_path / "o" / "pk.db")
+    assert SqliteGitHubSync(other, token="t", session=gh).download() is False
+    assert not os.path.exists(other)
+
+
+def test_download_rejects_missing_or_bogus_remote(path):
+    gh = FakeGitHub()
+    assert SqliteGitHubSync(path, token="t", session=gh).download() is False
+    gh.files[REMOTE] = b"<html>not a zip</html>"
+    assert SqliteGitHubSync(path, token="t", session=gh).download() is False
+    assert not os.path.exists(path)
+
+
+def test_zip_without_a_database_is_rejected(path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("evil.txt", "hello")
+    gh = FakeGitHub()
+    gh.files[REMOTE] = buf.getvalue()
+    assert SqliteGitHubSync(path, token="t", session=gh).download() is False
+    assert not os.path.exists(path)
+
+
+def test_push_without_token_does_nothing(path, monkeypatch):
+    make_db(path)
+    gh = FakeGitHub()
+    sync = SqliteGitHubSync(path, session=gh)
+    monkeypatch.setattr(SqliteGitHubSync, "token", property(lambda self: None))
+    assert sync.push() is False and sync.schedulePush() is None
+    assert gh.puts == []
+
+
+def test_push_failure_never_raises_and_is_retried_at_next_flush(path):
+    make_db(path)
+    http = MagicMock()
+    http.get.side_effect = RuntimeError("network down")
+    sync = SqliteGitHubSync(path, token="t", session=http)
+    assert sync.push() is False and sync._dirty is True
+
+
+def test_schedule_is_debounced_and_flush_pushes_immediately(path):
+    make_db(path)
+    gh = FakeGitHub()
+    sync = SqliteGitHubSync(path, token="t", session=gh, debounceSeconds=3600)
+    for _ in range(5):
+        sync.schedulePush()
+    assert gh.puts == []  # waiting for the debounce
+    assert sync.flush() is True and len(gh.puts) == 1
+    assert sync.flush() is False  # nothing dirty any more
+
+
+def test_max_part_size_can_be_set_from_the_environment(path, monkeypatch):
+    monkeypatch.setenv("PK_SQLITE_MAX_PART_MB", "1")
+    assert SqliteGitHubSync(path, token="t").maxPartBytes == 1024 * 1024
+    monkeypatch.setenv("PK_SQLITE_MAX_PART_MB", "junk")
+    assert SqliteGitHubSync(path, token="t").maxPartBytes == 50 * 1024 * 1024
+
+
+# ---------- DBManager on its own SQLite ----------
+
+@pytest.fixture
+def own_db(path, monkeypatch):
+    monkeypatch.setenv("PK_DB_PROVIDER", "sqlite")
+    monkeypatch.setenv("PK_SQLITE_PATH", path)
+    DBManager._schemaReadyFor.clear()
+    monkeypatch.setattr(SqliteGitHubSync, "download", lambda self, force=False: False)
+    monkeypatch.setattr(SqliteGitHubSync, "installShutdownHooks", lambda self: None)
+    pushes = []
+    monkeypatch.setattr(SqliteGitHubSync, "schedulePush", lambda self: pushes.append(1))
+    mgr = DBManager()
+    yield mgr, pushes
+    mgr.close()
+    DBManager._schemaReadyFor.clear()
+
+
+def test_provider_selection(monkeypatch):
+    monkeypatch.delenv("PK_DB_PROVIDER", raising=False)
+    assert DBManager.provider() == "turso"
+    monkeypatch.setenv("PK_DB_PROVIDER", " SQLite ")
+    assert DBManager.provider() == "sqlite"
+    monkeypatch.setenv("PK_DB_PROVIDER", "mysql")
+    assert DBManager.provider() == "turso"
+
+
+def test_own_sqlite_creates_schema_and_queues_push_on_every_commit(own_db, path):
+    mgr, pushes = own_db
+    assert os.path.exists(path)
+    tables = {r[0] for r in mgr.connection().execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"users", "alertsubscriptions", "scannerjobs", "alertssummary"} <= tables
+    before = len(pushes)
+    mgr.topUpAlertSubscriptionBalance(5, 100)
+    assert len(pushes) > before
+    assert mgr.alertsForUser(5).balance == 100
+
+
+def test_own_sqlite_full_subscription_flow_and_restart(own_db, path, monkeypatch):
+    mgr, pushes = own_db
+    mgr.topUpAlertSubscriptionBalance(5, 1000)
+    n = len(pushes)
+    status, bal = mgr.subscribeToScan(5, "X_12_23", 465, "MONTHLY")
+    assert (status, bal) == ("SUBSCRIBED", 535) and len(pushes) > n  # transactional commit also queues a push
+    mgr.resetScannerJobs()
+    mgr.close()
+    again = DBManager()  # a restart: same file
+    try:
+        assert "X_12_23" in again.alertsForUser(5).scannerJobs  # monthly plan survived reset + restart
+    finally:
+        again.close()

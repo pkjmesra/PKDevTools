@@ -8,6 +8,15 @@ from PKDevTools.classes.DBManager import DBManager, PKScannerJob, PKUser, PKUser
 from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 
 
+def assert_executed_once(cursor, query, params=None):
+    """The one execute() call matched the SQL (whitespace-insensitive) and parameters."""
+    assert cursor.execute.call_count == 1, cursor.execute.call_args_list
+    args = cursor.execute.call_args.args
+    assert " ".join(args[0].split()) == " ".join(query.split())
+    if params is not None:
+        assert tuple(args[1]) == tuple(params)
+
+
 @pytest.fixture
 def db_manager():
     """Fixture that provides a DBManager instance with mocked connection."""
@@ -21,6 +30,7 @@ def db_manager():
         manager.url = "test.db"
         manager.token = "test_token"
         manager.conn = mock_conn
+        manager.libsql_available = True  # these tests exercise the Turso (libsql) path
 
         # Common mock setup
         mock_cursor.execute.return_value = mock_cursor
@@ -56,8 +66,10 @@ class TestDBManager:
     def test_connection(self, db_manager):
         """Test establishing a database connection."""
         manager, mock_conn, _ = db_manager
+        manager.conn = None  # not connected yet
         conn = manager.connection()
         assert conn == mock_conn
+        assert manager.connection() is conn  # reused, not reconnected
         libsql.connect.assert_called_once_with(
             database="test.db", auth_token="test_token"
         )
@@ -120,15 +132,15 @@ class TestDBManager:
             otpvaliduntil, totptoken, subscriptionmodel)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """
-        mock_cursor.execute.assert_called_once_with(
-            expected_query.strip(),
+        assert_executed_once(
+            mock_cursor, expected_query,
             (
                 123,
                 "testuser",
                 "Test User",
                 "test@example.com",
                 "1234567890",
-                None,
+                "",  # a missing otpvaliduntil is stored as an empty string
                 "TESTTOKEN123",
                 "premium",
             ),
@@ -148,17 +160,17 @@ class TestDBManager:
                 otpvaliduntil = ?, totptoken = ?, subscriptionmodel = ?, lastotp = ?
             WHERE userid = ?
         """
-        mock_cursor.execute.assert_called_once_with(
-            expected_query.strip(),
+        assert_executed_once(
+            mock_cursor, expected_query,
             (
                 "testuser",
                 "Test User",
                 "test@example.com",
                 "1234567890",
-                None,
+                "",
                 "TESTTOKEN123",
                 "premium",
-                None,
+                "",
                 123,
             ),
         )
@@ -192,8 +204,7 @@ class TestDBManager:
             ON CONFLICT(userId) DO UPDATE
             SET balance = balance + excluded.balance;
         """
-        mock_cursor.execute.assert_called_once_with(
-            expected_query.strip(), (123, 50.0))
+        assert_executed_once(mock_cursor, expected_query, (123, 50.0))
         mock_conn.commit.assert_called_once()
 
     def test_reset_scanner_jobs(self, db_manager):
@@ -201,7 +212,11 @@ class TestDBManager:
         manager, mock_conn, mock_cursor = db_manager
         mock_cursor.rowcount = 1
 
-        result = manager.resetScannerJobs()
+        # Restoring multi-day subscriptions after the reset is covered in
+        # DBManagerSubscriptions_test.py on a real SQLite database.
+        with patch.object(manager, "restoreStandingSubscriptions") as restore:
+            result = manager.resetScannerJobs()
+        restore.assert_called_once()
         assert result is True
 
         # Check delete call
@@ -229,9 +244,7 @@ class TestDBManager:
                 INSERT INTO alertssummary (userId, scannerId, timestamp)
                 VALUES (?, ?, ?)
             """
-            mock_cursor.execute.assert_called_once_with(
-                expected_query.strip(), (123, "SCAN1", test_time)
-            )
+            assert_executed_once(mock_cursor, expected_query, (123, "SCAN1", test_time))
             mock_conn.commit.assert_called_once()
 
     def test_remove_scanner_job(self, db_manager):
@@ -298,5 +311,11 @@ class TestDBManager:
             ),
         ]
 
-        mock_cursor.execute.assert_has_calls(expected_calls)
-        assert mock_conn.commit.call_count == 3
+        # Compare whitespace-insensitively and as an ordered subsequence: the manager may also
+        # run housekeeping statements (plan table, standing plan delete) around these three.
+        def norm(c):
+            return (" ".join(c.args[0].split()),) + tuple(c.args[1:])
+        executed = iter(norm(c) for c in mock_cursor.execute.call_args_list)
+        for expected in expected_calls:
+            assert norm(expected) in executed, f"missing or out of order: {expected}"
+        assert mock_conn.commit.call_count >= 3

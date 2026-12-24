@@ -281,6 +281,18 @@ otp, subscription_model, validity, user = db.getOTP(
 # Scanner job subscriptions
 db.subscribeScannerForUser(userID=12345, scannerIDs="X:12:9,X:12:31")
 subscriptions = db.getSubscribedScannersByUser(userID=12345)
+
+# Alert plans: charge + register + record the plan in one transaction
+status, balance = db.subscribeToScan(12345, "X_12_23", charge=465, plan="MONTHLY")  # DAILY|WEEKLY|MONTHLY|CREDITS
+db.standingSubscriptions(12345)                    # active multi-day plans
+db.resetScannerJobs()                              # daily reset; keeps unexpired WEEKLY/MONTHLY plans
+db.restoreStandingSubscriptions(charge=True)       # at market open: re-enable plans, charge CREDITS one day, lapse/expire
+
+# Own SQLite instead of Turso: PK_DB_PROVIDER=sqlite (file: PK_SQLITE_PATH, default results/Data/pkscreener_data.db).
+# The file is fetched from the actions-data-download branch when missing, the schema is created if needed,
+# and a zipped snapshot is pushed there (debounced, via the GitHub contents API, needs GITHUB_TOKEN) after commits
+# and on shutdown. Zips over 50MB (PK_SQLITE_MAX_PART_MB) are split into .zip.001/.002/... + a .zip.parts.json
+# manifest (SHA-256) and recombined on download. db.close() flushes any pending upload. See PKDevTools/classes/SqliteGitHubSync.py.
 ```
 
 #### DatabaseSyncChecker
