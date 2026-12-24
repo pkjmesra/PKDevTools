@@ -833,3 +833,11 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 [New Features]: https://github.com/pkjmesra/PKTools/actions/workflows/w10-workflow-features-test.yml
 [New Release-badge]: https://github.com/pkjmesra/PKTools/actions/workflows/w1-workflow-build-matrix.yml/badge.svg
 [New Release]: https://github.com/pkjmesra/PKTools/actions/workflows/w1-workflow-build-matrix.yml
+
+## Signed plan claim in the OTP PDF (`PlanClaim`)
+
+`PKUserSusbscriptions.updateUserSubscription` stores a signed claim (`userid`, plan value, `validUntil`, subscribed scans) in the document info of each user's OTP-protected PDF (`PKPikey.createFile(..., claim=token)`, `PKPikey.readClaim`). `PlanClaim.verify(token, userid)` returns `(status, claim)`; status is `OK`, `MISSING`, `BAD_SIGNATURE`, `WRONG_USER` or `EXPIRED`.
+
+- Keys: `python -m PKDevTools.classes.PlanClaim keygen`. Private key -> `PK_PLAN_SIGNING_KEY` (CI secret, only where PDFs are built). Public key -> `PK_PLAN_PUBLIC_KEY` or `PlanClaim.PUBLIC_KEY_B64` (ships with clients).
+- No signing key: PDFs are created without a claim. No public key: clients skip verification.
+- `PKUserSusbscriptions.grantFromAlertPlans` gives users who paid via the alerts balance (31 / 40 one-scan day passes, `ALL` packages) the matching `subscriptionmodel` and `otpvaliduntil` (never a balance top-up, never a downgrade), so they get a PDF and console access. Expired plans fall into the existing removal path.

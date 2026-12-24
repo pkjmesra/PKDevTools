@@ -109,8 +109,76 @@ class PKUserSusbscriptions:
         )
         PKUserSusbscriptions.updateUserSubscription(user, dbManager)
 
+    ALL_SCANS_MODEL_VALUE = {"ALL_1D": 130, "ALL_1W": 600, "ALL_1M": 2000, "ALL_6M": 11000, "ALL_1Y": 22000}
+
+    @classmethod
+    def alertEntitlement(self, user: PKUser, dbManager: DBManager, today=None):
+        """
+        What the user holds in the alert tables right now, as (modelValue, validUntil, scans), or None.
+        A subscribed scan is a one-day pass: 31 (regular) or 40 (piped), valid today. The ``ALL``
+        scan id is an All_Scans package: its price tier, valid until its standing plan's last day.
+        These are bought with the alerts balance, so no payment ever set ``users.subscriptionmodel``
+        for them; this is what gives them a console login (PDF).
+        """
+        today = today or PKDateUtilities.YmdStringFromDate()
+        try:
+            alertUser = dbManager.alertsForUser(int(user.userid))
+            jobs = [str(j).upper() for j in (getattr(alertUser, "scannerJobs", None) or []) if str(j).strip()]
+            if not jobs:
+                return None
+            if "ALL" in jobs:
+                value, until = PKSubscriptionModel.All_Scans_1_Day.value, today
+                standing = dbManager.standingSubscriptions(int(user.userid)) if hasattr(dbManager, "standingSubscriptions") else []
+                for sub in standing:
+                    if str(sub.get("scannerId", "")).upper() == "ALL" and str(sub.get("validUntil") or "") >= until:
+                        value = self.ALL_SCANS_MODEL_VALUE.get(str(sub.get("plan")).upper(), value)
+                        until = str(sub["validUntil"])
+                return value, until, ["ALL"]
+            piped = any(j.startswith("P_") or ">|" in j for j in jobs)
+            return (PKSubscriptionModel.One_Piped_Scan_Alerts_1_Day.value if piped
+                    else PKSubscriptionModel.One_Reg_Scan_Alerts_1_Day.value), today, jobs
+        except Exception as e:  # pragma: no cover
+            from PKDevTools.classes.log import default_logger
+            default_logger().debug(e, exc_info=True)
+            return None
+
+    @classmethod
+    def claimFor(self, user: PKUser, dbManager: DBManager = None):
+        """Signed PlanClaim token for the user's current model/validity (None if signing is not set up)."""
+        from PKDevTools.classes import PlanClaim
+        try:
+            scans = []
+            if dbManager is not None and hasattr(dbManager, "alertsForUser"):
+                alertUser = dbManager.alertsForUser(int(user.userid))
+                scans = [str(j).upper() for j in (getattr(alertUser, "scannerJobs", None) or []) if str(j).strip()]
+            model = int(str(user.subscriptionmodel))
+            name = PKUserSusbscriptions().subscriptionValueKeyPairs.get(str(model), "")
+            return PlanClaim.issue(user.userid, model, user.otpvaliduntil, scans, plan=name)
+        except Exception:  # pragma: no cover
+            return None
+
+    @classmethod
+    def grantFromAlertPlans(self, user: PKUser, dbManager: DBManager):
+        """
+        Give a user who paid through the alerts balance the matching subscription model and validity
+        (unless they already hold at least that), so the usual OTP PDF - and with it the console
+        login - is created for them. Returns True when the user record was changed.
+        """
+        ent = self.alertEntitlement(user, dbManager)
+        if ent is None:
+            return False
+        value, until, _ = ent
+        current = str(user.subscriptionmodel or "")
+        if current.isdigit() and int(current) >= value and str(user.otpvaliduntil or "") >= until:
+            return False
+        user.subscriptionmodel, user.otpvaliduntil = str(value), until
+        dbManager.updateUserModel(user.userid, PKUserModel.subscriptionmodel, user.subscriptionmodel)
+        dbManager.updateUserModel(user.userid, PKUserModel.otpvaliduntil, user.otpvaliduntil)
+        return True
+
     @classmethod
     def updateUserSubscription(self, user: PKUser, dbManager: DBManager):
+        self.grantFromAlertPlans(user, dbManager)
         # Let's remove the subscriptions for those for which the validity has already expired
         # or there is no subscription!
         # No subscription cases
@@ -154,7 +222,8 @@ class PKUserSusbscriptions:
             created, fileKey = dbManager.refreshOTPForUser(user)
             if created:
                 fileCreated = PKPikey.createFile(
-                    str(user.userid), fileKey, "PKScreener"
+                    str(user.userid), fileKey, "PKScreener",
+                    claim=PKUserSusbscriptions.claimFor(user, dbManager)
                 )
                 print(f"OTP updated for user:{user.userid}")
                 print(
@@ -200,7 +269,8 @@ class PKUserSusbscriptions:
             created, fileKey = dbManager.refreshOTPForUser(user)
             if created:
                 fileCreated = PKPikey.createFile(
-                    str(user.userid), fileKey, "PKScreener"
+                    str(user.userid), fileKey, "PKScreener",
+                    claim=PKUserSusbscriptions.claimFor(user, dbManager)
                 )
                 print(
                     f"Subscription updated for user:{user.userid} to subscription: {user.subscriptionmodel}, validity: {user.otpvaliduntil}"

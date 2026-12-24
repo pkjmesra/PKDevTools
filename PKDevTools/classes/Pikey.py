@@ -37,9 +37,14 @@ class PKPikey:
         )
         return filePath
 
-    def createFile(fileName: str, fileKey: str, owner: str):
+    CLAIM_KEY = "/PKClaim"
+
+    def createFile(fileName: str, fileKey: str, owner: str, claim: str = None):
+        """Create the OTP-protected PDF. ``claim`` (PlanClaim token) is stored in its document info."""
         try:
             file = pikepdf.Pdf.new()
+            if claim:
+                file.docinfo[PKPikey.CLAIM_KEY] = claim
             PKPikey.saveFile(
     file,
     PKPikey.savedFilePath(fileName),
@@ -61,6 +66,15 @@ class PKPikey:
         except BaseException:
             PKPikey.removeSavedFile(fileName)
             return False
+
+    def readClaim(fileName: str, fileKey: str):
+        """The PlanClaim token stored in the PDF, or None (no claim, wrong password, no file)."""
+        try:
+            with pikepdf.Pdf.open(PKPikey.savedFilePath(fileName), password=fileKey) as pdf:
+                value = pdf.docinfo.get(PKPikey.CLAIM_KEY)
+                return str(value) if value is not None else None
+        except BaseException:
+            return None
 
     def saveFile(file, fileName: str, fileKey: str, owner: str):
         try:
