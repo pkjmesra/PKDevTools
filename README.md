@@ -288,6 +288,8 @@ db.standingSubscriptions(12345)                    # active multi-day plans
 db.resetScannerJobs()                              # daily reset; keeps unexpired ALL_* packages
 db.setAutoRenew(12345, 'ALL', True)                # any plan except CREDITS (always renews); subscribeToScan(..., autoRenew=True) too
 db.restoreStandingSubscriptions(charge=True)       # at market open: re-enable plans, charge CREDITS one day, lapse/expire
+db.cancelScanSubscription(12345, 'X_12_23')       # unsubscribe; charge reversed once if no alert was sent and it was the only subscription
+db.refundUnalertedCharges()                        # after the close: reverse one-day charges of users with no alert that day (also run by resetScannerJobs)
 
 # Own SQLite instead of Turso: PK_DB_PROVIDER=sqlite (file: PK_SQLITE_PATH, default results/Data/pkscreener_data.db).
 # The file is fetched from the actions-data-download branch when missing, the schema is created if needed,

@@ -475,6 +475,9 @@ class SubscriptionPlan:
     ALL_SCANS = "ALL"  # the scan id all-scans plans are stored under
     VALIDITY_DAYS = {DAILY: 1, ALL_1D: 1, ALL_1W: 7, ALL_1M: 30, ALL_6M: 182, ALL_1Y: 365}
 
+    # Plans whose charge buys one trading day (so "no alert all day" can be refunded at the close).
+    ONE_DAY_PLANS = (DAILY, CREDITS, ALL_1D)
+
     @staticmethod
     def isAllScansPlan(plan):
         return str(plan).upper() in SubscriptionPlan.ALL_SCANS_PLANS
@@ -1288,6 +1291,10 @@ class DBManager:
         success1 = False
         success2 = False
         try:
+            self.refundUnalertedCharges()  # before the one-day plans are dropped below
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+        try:
             result = self.execute_query("DELETE from scannerjobs", commit=True)
             if result:
                 print(f"{result.rowcount} rows deleted from scannerjobs")
@@ -1437,16 +1444,20 @@ class DBManager:
                     price REAL DEFAULT 0,
                     createdOn TEXT DEFAULT '',
                     autoRenew INTEGER DEFAULT 0,
+                    chargedAt TEXT DEFAULT '',
+                    refunded INTEGER DEFAULT 0,
                     PRIMARY KEY (userId, scannerId)
                 )
                 """,
                 commit=True,
             )
-            try:  # a table created before auto-renew existed
-                self.execute_query("ALTER TABLE standingsubscriptions ADD COLUMN autoRenew INTEGER DEFAULT 0",
-                                   commit=True)
-            except Exception:
-                pass  # the column is already there
+            for column in ("autoRenew INTEGER DEFAULT 0",   # tables created before these existed
+                           "chargedAt TEXT DEFAULT ''",     # when the latest charge was taken
+                           "refunded INTEGER DEFAULT 0"):   # 1 once that charge was reversed (once only)
+                try:
+                    self.execute_query(f"ALTER TABLE standingsubscriptions ADD COLUMN {column}", commit=True)
+                except Exception:
+                    pass  # the column is already there
             DBManager._schemaReadyFor.add(key)
         except Exception as e:  # pragma: no cover
             print(f"Could not ensureSubscriptionSchema\n{e}")
@@ -1535,12 +1546,14 @@ class DBManager:
             cursor.execute(
                 """
                 INSERT OR REPLACE INTO standingsubscriptions
-                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn, autoRenew)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn, autoRenew,
+                 chargedAt, refunded)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 (userID, scanId, plan, SubscriptionPlan.validUntil(plan, today),
                  (chargedFor or today) if plan == SubscriptionPlan.CREDITS else today,
-                 charge, today, 1 if (autoRenew or plan == SubscriptionPlan.CREDITS) else 0))
+                 charge, today, 1 if (autoRenew or plan == SubscriptionPlan.CREDITS) else 0,
+                 self._chargeStamp(today)))
             conn.commit()
             self._afterCommit()
             return "SUBSCRIBED", balance - charge
@@ -1560,7 +1573,8 @@ class DBManager:
         try:
             if not self.ensureSubscriptionSchema():
                 return subs
-            query = ("SELECT userId, scannerId, plan, validUntil, lastChargedOn, price, autoRenew "
+            query = ("SELECT userId, scannerId, plan, validUntil, lastChargedOn, price, autoRenew, "
+                     "chargedAt, refunded "
                      "FROM standingsubscriptions")
             result = self.execute_query(
                 query + (" WHERE userId = ?" if userID is not None else ""),
@@ -1568,10 +1582,17 @@ class DBManager:
             for row in (result.fetchall() if result else []):
                 subs.append({"userId": row[0], "scannerId": row[1], "plan": row[2],
                              "validUntil": row[3] or "", "lastChargedOn": row[4] or "",
-                             "price": row[5] or 0, "autoRenew": bool(row[6])})
+                             "price": row[5] or 0, "autoRenew": bool(row[6]),
+                             "chargedAt": row[7] or "", "refunded": bool(row[8])})
         except Exception as e:  # pragma: no cover
             default_logger().debug(e, exc_info=True)
         return subs
+
+    @staticmethod
+    def _chargeStamp(day=None):
+        """'YYYY-MM-DD HH:MM:SS' for a charge taken on ``day`` now (same format as alertssummary)."""
+        day = day or PKDateUtilities.YmdStringFromDate()
+        return f"{day} {PKDateUtilities.currentDateTime().strftime('%H:%M:%S')}"
 
     def _materialiseScan(self, userID, scanId):
         """Add a scan to the "active today" view for a user."""
@@ -1587,9 +1608,9 @@ class DBManager:
         try:
             cursor = conn.cursor()
             marked = cursor.execute(
-                "UPDATE standingsubscriptions SET lastChargedOn = ? "
+                "UPDATE standingsubscriptions SET lastChargedOn = ?, chargedAt = ?, refunded = 0 "
                 "WHERE userId = ? AND scannerId = ? AND lastChargedOn != ?",
-                (day, userID, scanId, day))
+                (day, self._chargeStamp(day), userID, scanId, day))
             if marked.rowcount != 1:
                 conn.rollback()
                 return False
@@ -1609,6 +1630,137 @@ class DBManager:
             except Exception:
                 pass
             return False
+
+    # ---- reversal of charges that bought no alerts --------------------------------------
+    def _alertsSince(self, cursor, userID, since):
+        """Alerts recorded for a user at or after a 'YYYY-MM-DD HH:MM:SS' moment."""
+        return cursor.execute(
+            "SELECT COUNT(*) FROM alertssummary WHERE userId = ? AND timestamp >= ?",
+            (userID, since)).fetchone()[0]
+
+    def _reverseCharge(self, cursor, userID, scanId, price, deleteRow):
+        """
+        The ONE place a charge is reversed. The standing row is the guard: it only matches while
+        ``refunded = 0``, so whichever of the end-of-day settlement and the user's cancellation
+        gets here first reverses the charge, and the other finds nothing to reverse. Must run
+        inside the caller's transaction (it does not commit).
+        """
+        if deleteRow:
+            gate = cursor.execute(
+                "DELETE FROM standingsubscriptions WHERE userId = ? AND scannerId = ? AND refunded = 0",
+                (userID, scanId))
+        else:
+            gate = cursor.execute(
+                "UPDATE standingsubscriptions SET refunded = 1 "
+                "WHERE userId = ? AND scannerId = ? AND refunded = 0", (userID, scanId))
+        if gate.rowcount != 1:
+            return False
+        credited = cursor.execute(
+            "UPDATE alertsubscriptions SET balance = balance + ? WHERE userId = ?", (price, userID))
+        if credited.rowcount != 1:
+            raise RuntimeError("no balance row to credit")  # rolls the whole reversal back
+        return True
+
+    def _remainingSubscriptions(self, userID, excluding=None):
+        """Scan ids a user is still subscribed to (today's view plus standing plans, e.g. dormant credits)."""
+        remaining = []
+        try:
+            for sub in self.standingSubscriptions(userID):
+                remaining.append(sub["scannerId"])
+            user = self.alertsForUser(userID)
+            remaining += [j for j in (user.scannerJobs if user is not None else []) if j]
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+        return [j for j in dict.fromkeys(remaining) if j != excluding]
+
+    def cancelScanSubscription(self, userID, scanId):
+        """Unsubscribe a user from a scan and reverse the charge if it bought nothing.
+
+        The charge is reversed (once) only if the user has received NO alert since it was taken and
+        this was the only scan option they were subscribed to. If any alert was sent, or the charge
+        was already reversed (for example by the end-of-day settlement), nothing is returned.
+        Either way the user is unsubscribed.
+
+        Returns:
+            dict: {"removed": bool, "refunded": amount (0 if none), "balance": current balance,
+            "remaining": [scan ids still subscribed to]}
+        """
+        scanId = str(scanId).strip().upper()
+        refunded = 0
+        conn = None
+        try:
+            if self.ensureSubscriptionSchema():
+                conn = self.connection()
+                cursor = conn.cursor()
+                row = cursor.execute(
+                    "SELECT price, chargedAt FROM standingsubscriptions "
+                    "WHERE userId = ? AND scannerId = ? AND refunded = 0", (userID, scanId)).fetchone()
+                eligible = (row is not None and (row[0] or 0) > 0 and row[1]
+                            and not self._remainingSubscriptions(userID, excluding=scanId)
+                            and self._alertsSince(cursor, userID, row[1]) == 0)
+                if eligible and self._reverseCharge(cursor, userID, scanId, row[0], deleteRow=True):
+                    conn.commit()
+                    self._afterCommit()
+                    refunded = row[0]
+                else:
+                    conn.rollback()
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            refunded = 0
+        removed = self.removeScannerJob(userID, scanId)
+        user = self.alertsForUser(userID)
+        return {"removed": bool(removed) or refunded > 0, "refunded": refunded,
+                "balance": (user.balance or 0) if user is not None else 0,
+                "remaining": self._remainingSubscriptions(userID, excluding=scanId)}
+
+    def refundUnalertedCharges(self, today=None):
+        """End-of-day settlement: reverse one-day charges for days on which the user got no alert.
+
+        For every unreversed charge that bought a single trading day (DAILY, CREDITS, ALL_1D) whose
+        day is today or earlier: if the user was sent no alert at all on that day, the charge is
+        reversed, once. A single alert on that day, for any of the user's subscriptions, keeps
+        every charge of theirs for the day. Longer packages are not touched.
+
+        Returns:
+            list[dict]: {"userId", "scannerId", "amount", "day", "balance", "remaining"} per reversal
+        """
+        done = []
+        today = today or PKDateUtilities.YmdStringFromDate()
+        for sub in self.standingSubscriptions():
+            day, price = sub["lastChargedOn"], sub["price"]
+            if (sub["refunded"] or not sub["chargedAt"] or price <= 0 or not day or day > today
+                    or sub["plan"] not in SubscriptionPlan.ONE_DAY_PLANS):
+                continue
+            userID, scanId = sub["userId"], sub["scannerId"]
+            conn = None
+            try:
+                conn = self.connection()
+                cursor = conn.cursor()
+                alerts = cursor.execute(
+                    "SELECT COUNT(*) FROM alertssummary WHERE userId = ? AND substr(timestamp, 1, 10) = ?",
+                    (userID, day)).fetchone()[0]
+                if alerts == 0 and self._reverseCharge(cursor, userID, scanId, price, deleteRow=False):
+                    conn.commit()
+                    self._afterCommit()
+                    user = self.alertsForUser(userID)
+                    done.append({"userId": userID, "scannerId": scanId, "amount": price, "day": day,
+                                 "balance": (user.balance or 0) if user is not None else 0,
+                                 "remaining": self._remainingSubscriptions(userID, excluding=None)})
+                else:
+                    conn.rollback()
+            except Exception as e:  # pragma: no cover
+                default_logger().debug(e, exc_info=True)
+                try:
+                    if conn is not None:
+                        conn.rollback()
+                except Exception:
+                    pass
+        return done
 
     def setAutoRenew(self, userID, scanId, enabled):
         """Turn auto-renew on/off for a standing subscription (CREDITS cannot be turned off: cancel it)."""
@@ -1630,9 +1782,10 @@ class DBManager:
         try:
             cursor = conn.cursor()
             extended = cursor.execute(
-                "UPDATE standingsubscriptions SET validUntil = ?, lastChargedOn = ? "
+                "UPDATE standingsubscriptions SET validUntil = ?, lastChargedOn = ?, chargedAt = ?, refunded = 0 "
                 "WHERE userId = ? AND scannerId = ? AND validUntil != '' AND validUntil < ?",
-                (SubscriptionPlan.validUntil(plan, today), today, userID, scanId, today))
+                (SubscriptionPlan.validUntil(plan, today), today, self._chargeStamp(today),
+                 userID, scanId, today))
             if extended.rowcount != 1:
                 conn.rollback()
                 return False

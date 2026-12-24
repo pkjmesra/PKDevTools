@@ -41,6 +41,13 @@ def db(conn):
     return SqliteDBManager(conn)
 
 
+@pytest.fixture
+def no_settlement(monkeypatch):
+    """The reset normally reverses no-alert one-day charges first (tested separately below);
+    these older tests are about plan persistence/charging, so they turn that step off."""
+    monkeypatch.setattr(DBManager, "refundUnalertedCharges", lambda self, today=None: [])
+
+
 def ymd(n=0):
     return PKDateUtilities.YmdStringFromDate(n=n)
 
@@ -217,6 +224,7 @@ def test_cancel_for_one_user_keeps_the_others(db):
 
 # ---------- credits: subscribed for as long as the balance lasts ----------
 
+@pytest.mark.usefixtures("no_settlement")
 def test_credits_survive_the_reset_dormant_and_are_charged_once_per_day_at_open(db):
     fund(db, 1, 100)
     db.subscribeToScan(1, "X_CR", 31, "CREDITS")        # first day paid now
@@ -233,6 +241,7 @@ def test_credits_survive_the_reset_dormant_and_are_charged_once_per_day_at_open(
     assert active_view(db) == {"X_CR": ["1"]}
 
 
+@pytest.mark.usefixtures("no_settlement")
 def test_credits_lapse_when_the_balance_runs_out_and_are_removed(db):
     fund(db, 1, 62)
     db.subscribeToScan(1, "X_CR", 31, "CREDITS")         # 31 left: exactly one more day
@@ -255,6 +264,7 @@ def test_topping_up_extends_credits(db):
     assert db.restoreStandingSubscriptions(today=ymd(1))["restored"] == [(1, "X_CR")]
 
 
+@pytest.mark.usefixtures("no_settlement")
 def test_one_users_lapse_does_not_affect_another(db):
     fund(db, 1, 31)
     fund(db, 2, 500)
@@ -284,6 +294,7 @@ def test_restore_never_creates_a_subscription_for_a_user_without_standing_rows(d
 # ---------- auto-renew combined with any plan ----------
 
 @pytest.mark.parametrize("plan,days", [("DAILY", 1), ("ALL_1D", 1), ("ALL_1W", 7), ("ALL_1M", 30), ("ALL_6M", 182), ("ALL_1Y", 365)])
+@pytest.mark.usefixtures("no_settlement")
 def test_auto_renew_charges_the_next_term_when_the_current_one_ends(db, plan, days):
     fund(db, 1, 1000)
     start = ymd()
@@ -302,6 +313,7 @@ def test_auto_renew_charges_the_next_term_when_the_current_one_ends(db, plan, da
     assert balance(db, 1) == 800
 
 
+@pytest.mark.usefixtures("no_settlement")
 def test_auto_renew_is_dormant_over_the_reset_and_charged_at_open(db):
     fund(db, 1, 1000)
     db.subscribeToScan(1, "x", 100, "ALL_1D", today=ymd(-1), autoRenew=True)
@@ -332,3 +344,148 @@ def test_set_auto_renew_toggles_and_credits_cannot_be_switched_off(db):
     db.subscribeToScan(2, "X_CR", 31, "CREDITS")
     assert db.setAutoRenew(2, "X_CR", False) is False
     assert db.standingSubscriptions(2)[0]["autoRenew"] is True
+
+
+# ---------- reversal of charges that bought no alerts ----------
+
+def alert(db, userId, scanId, day=None, time="12:00:00"):
+    db.execute_query("INSERT INTO alertssummary(userId, scannerId, timestamp) VALUES (?,?,?)",
+                     (userId, scanId, f"{day or ymd()} {time}"), commit=True)
+
+
+def test_cancel_before_any_alert_reverses_the_only_subscription_charge(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    out = db.cancelScanSubscription(1, "x_a")
+    assert out == {"removed": True, "refunded": 31, "balance": 100, "remaining": []}
+    assert balance(db, 1) == 100 and db.standingSubscriptions(1) == [] and db.usersForScannerJobId("X_A") == []
+
+
+def test_cancel_after_an_alert_keeps_the_charge(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    alert(db, 1, "X_A", time="23:59:59")  # after the charge, whatever the clock says
+    out = db.cancelScanSubscription(1, "X_A")
+    assert out["removed"] is True and out["refunded"] == 0 and out["balance"] == 69
+    assert db.usersForScannerJobId("X_A") == []
+
+
+def test_an_alert_from_before_the_purchase_does_not_count(db):
+    fund(db, 1, 100)
+    alert(db, 1, "X_OLD", time="00:00:01")
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    assert db.cancelScanSubscription(1, "X_A")["refunded"] == 31
+
+
+def test_cancel_is_not_reversed_when_another_scan_is_still_subscribed(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    db.subscribeToScan(1, "X_B", 31, "DAILY")
+    out = db.cancelScanSubscription(1, "X_A")
+    assert out["refunded"] == 0 and out["remaining"] == ["X_B"] and out["balance"] == 38
+    out = db.cancelScanSubscription(1, "X_B")  # now it is the only one, still no alert
+    assert out["refunded"] == 31 and out["balance"] == 69
+
+
+def test_cancelling_a_package_before_any_alert_reverses_its_full_price(db):
+    fund(db, 1, 3000)
+    db.subscribeToScan(1, "x", 2000, "ALL_1M")
+    out = db.cancelScanSubscription(1, "ALL")
+    assert out["refunded"] == 2000 and out["balance"] == 3000
+
+
+def test_cancel_twice_reverses_once(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    assert db.cancelScanSubscription(1, "X_A")["refunded"] == 31
+    assert db.cancelScanSubscription(1, "X_A")["refunded"] == 0
+    assert balance(db, 1) == 100
+
+
+def test_day_with_no_alert_is_reversed_at_the_close_for_every_charge(db):
+    fund(db, 1, 500)
+    fund(db, 2, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    db.subscribeToScan(1, "X_B", 40, "DAILY")
+    db.subscribeToScan(2, "x", 130, "ALL_1D")
+    done = db.refundUnalertedCharges()
+    assert sorted((d["userId"], d["scannerId"], d["amount"]) for d in done) == [(1, "X_A", 31), (1, "X_B", 40), (2, "ALL", 130)]
+    assert balance(db, 1) == 500 and balance(db, 2) == 500
+    assert all(set(d) >= {"balance", "remaining", "day"} for d in done)
+
+
+def test_a_single_alert_keeps_all_of_that_users_charges_for_the_day(db):
+    fund(db, 1, 500)
+    fund(db, 2, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    db.subscribeToScan(1, "X_B", 40, "DAILY")
+    db.subscribeToScan(2, "X_A", 31, "DAILY")
+    alert(db, 1, "X_B")  # one alert, for only one of user 1's scans
+    done = db.refundUnalertedCharges()
+    assert [(d["userId"], d["scannerId"]) for d in done] == [(2, "X_A")]
+    assert balance(db, 1) == 429 and balance(db, 2) == 500
+
+
+def test_settlement_twice_reverses_once(db):
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    assert len(db.refundUnalertedCharges()) == 1
+    assert db.refundUnalertedCharges() == []
+    assert balance(db, 1) == 500
+
+
+def test_auto_reversal_then_user_cancel_reverses_only_once(db):
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    assert len(db.refundUnalertedCharges()) == 1           # at the close
+    out = db.cancelScanSubscription(1, "X_A")              # then the user stops it
+    assert out["refunded"] == 0 and out["balance"] == 500 and out["removed"] is True
+
+
+def test_user_cancel_then_settlement_reverses_only_once(db):
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    assert db.cancelScanSubscription(1, "X_A")["refunded"] == 31
+    assert db.refundUnalertedCharges() == [] and balance(db, 1) == 500
+
+
+def test_reset_settles_before_dropping_the_days_plans(db):
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "X_A", 31, "DAILY")
+    db.resetScannerJobs()
+    assert balance(db, 1) == 500 and db.standingSubscriptions(1) == []
+
+
+def test_long_packages_are_not_reversed_at_the_close(db):
+    fund(db, 1, 3000)
+    db.subscribeToScan(1, "x", 600, "ALL_1W")
+    assert db.refundUnalertedCharges() == [] and balance(db, 1) == 2400
+
+
+def test_credits_day_charge_is_reversed_when_no_alert_and_charged_again_the_next_morning(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_CR", 31, "CREDITS")
+    assert len(db.refundUnalertedCharges()) == 1 and balance(db, 1) == 100
+    db.resetScannerJobs()
+    out = db.restoreStandingSubscriptions(today=ymd(1))  # next morning: a fresh charge, a fresh chance
+    assert out["restored"] == [(1, "X_CR")] and balance(db, 1) == 69
+    assert db.standingSubscriptions(1)[0]["refunded"] is False
+    assert len(db.refundUnalertedCharges(today=ymd(1))) == 1 and balance(db, 1) == 100
+
+
+def test_a_charge_for_a_future_day_is_not_settled_early(db):
+    fund(db, 1, 100)
+    db.subscribeToScan(1, "X_CR", 31, "CREDITS", chargedFor=ymd(2))
+    assert db.refundUnalertedCharges() == []
+    assert len(db.refundUnalertedCharges(today=ymd(2))) == 1
+
+
+def test_auto_renewed_package_charge_is_reversed_if_the_renewed_day_had_no_alert(db):
+    fund(db, 1, 1000)
+    db.subscribeToScan(1, "x", 130, "ALL_1D", today=ymd(-1), autoRenew=True)
+    alert(db, 1, "X_A", day=ymd(-1))  # yesterday was alerted, so yesterday's charge stands
+    db.resetScannerJobs()
+    assert balance(db, 1) == 870
+    assert db.restoreStandingSubscriptions(today=ymd())["renewed"] == [(1, "ALL", 130)]
+    assert balance(db, 1) == 740
+    assert len(db.refundUnalertedCharges()) == 1 and balance(db, 1) == 870

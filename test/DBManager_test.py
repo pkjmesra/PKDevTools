@@ -214,8 +214,10 @@ class TestDBManager:
 
         # Restoring multi-day subscriptions after the reset is covered in
         # DBManagerSubscriptions_test.py on a real SQLite database.
-        with patch.object(manager, "restoreStandingSubscriptions") as restore:
+        with patch.object(manager, "restoreStandingSubscriptions") as restore, \
+                patch.object(manager, "refundUnalertedCharges") as settle:
             result = manager.resetScannerJobs()
+        settle.assert_called_once()  # no-alert charges are settled before the day's plans are dropped
         restore.assert_called_once()
         assert result is True
 
