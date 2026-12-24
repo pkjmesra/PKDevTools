@@ -1436,11 +1436,17 @@ class DBManager:
                     lastChargedOn TEXT DEFAULT '',
                     price REAL DEFAULT 0,
                     createdOn TEXT DEFAULT '',
+                    autoRenew INTEGER DEFAULT 0,
                     PRIMARY KEY (userId, scannerId)
                 )
                 """,
                 commit=True,
             )
+            try:  # a table created before auto-renew existed
+                self.execute_query("ALTER TABLE standingsubscriptions ADD COLUMN autoRenew INTEGER DEFAULT 0",
+                                   commit=True)
+            except Exception:
+                pass  # the column is already there
             DBManager._schemaReadyFor.add(key)
         except Exception as e:  # pragma: no cover
             print(f"Could not ensureSubscriptionSchema\n{e}")
@@ -1463,7 +1469,7 @@ class DBManager:
     """
 
     def subscribeToScan(self, userID, scanId, charge, plan=SubscriptionPlan.DAILY,
-                        today=None, chargedFor=None):
+                        today=None, chargedFor=None, autoRenew=False):
         """Charge a user and subscribe them to a scan for a plan, atomically.
 
         The balance check, the charge, the subscriber registration and the standing record
@@ -1478,6 +1484,9 @@ class DBManager:
             today (str, optional): YYYY-MM-DD, defaults to today (IST)
             chargedFor (str, optional): For CREDITS, the trading day this first charge pays
                 for (defaults to ``today``); renewals start the day after.
+            autoRenew (bool): With any plan: when the validity ends, charge ``charge`` again at the
+                next market open and extend the plan by one more term, for as long as the
+                balance can pay (CREDITS always renews).
 
         Returns:
             tuple: (status, balance) where status is one of "SUBSCRIBED",
@@ -1526,12 +1535,12 @@ class DBManager:
             cursor.execute(
                 """
                 INSERT OR REPLACE INTO standingsubscriptions
-                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn, autoRenew)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (userID, scanId, plan, SubscriptionPlan.validUntil(plan, today),
                  (chargedFor or today) if plan == SubscriptionPlan.CREDITS else today,
-                 charge, today))
+                 charge, today, 1 if (autoRenew or plan == SubscriptionPlan.CREDITS) else 0))
             conn.commit()
             self._afterCommit()
             return "SUBSCRIBED", balance - charge
@@ -1551,7 +1560,7 @@ class DBManager:
         try:
             if not self.ensureSubscriptionSchema():
                 return subs
-            query = ("SELECT userId, scannerId, plan, validUntil, lastChargedOn, price "
+            query = ("SELECT userId, scannerId, plan, validUntil, lastChargedOn, price, autoRenew "
                      "FROM standingsubscriptions")
             result = self.execute_query(
                 query + (" WHERE userId = ?" if userID is not None else ""),
@@ -1559,7 +1568,7 @@ class DBManager:
             for row in (result.fetchall() if result else []):
                 subs.append({"userId": row[0], "scannerId": row[1], "plan": row[2],
                              "validUntil": row[3] or "", "lastChargedOn": row[4] or "",
-                             "price": row[5] or 0})
+                             "price": row[5] or 0, "autoRenew": bool(row[6])})
         except Exception as e:  # pragma: no cover
             default_logger().debug(e, exc_info=True)
         return subs
@@ -1601,6 +1610,49 @@ class DBManager:
                 pass
             return False
 
+    def setAutoRenew(self, userID, scanId, enabled):
+        """Turn auto-renew on/off for a standing subscription (CREDITS cannot be turned off: cancel it)."""
+        try:
+            if not self.ensureSubscriptionSchema():
+                return False
+            result = self.execute_query(
+                "UPDATE standingsubscriptions SET autoRenew = ? WHERE userId = ? AND scannerId = ? AND plan != ?",
+                (1 if enabled else 0, userID, str(scanId).strip().upper(), SubscriptionPlan.CREDITS),
+                commit=True)
+            return bool(result is not None and result.rowcount == 1)
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            return False
+
+    def _renewTerm(self, userID, scanId, price, plan, today):
+        """Charge the next term of an expired auto-renew plan and extend it from ``today``, atomically."""
+        conn = self.connection()
+        try:
+            cursor = conn.cursor()
+            extended = cursor.execute(
+                "UPDATE standingsubscriptions SET validUntil = ?, lastChargedOn = ? "
+                "WHERE userId = ? AND scannerId = ? AND validUntil != '' AND validUntil < ?",
+                (SubscriptionPlan.validUntil(plan, today), today, userID, scanId, today))
+            if extended.rowcount != 1:
+                conn.rollback()
+                return False
+            paid = cursor.execute(
+                "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
+                (price, userID, price))
+            if paid.rowcount != 1:
+                conn.rollback()
+                return False
+            conn.commit()
+            self._afterCommit()
+            return True
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
+
     def restoreStandingSubscriptions(self, today=None, charge=True):
         """Rebuild the "active today" view from the standing subscriptions.
 
@@ -1614,10 +1666,14 @@ class DBManager:
             today (str, optional): YYYY-MM-DD the view is being built for (default today, IST)
             charge (bool): Whether CREDITS subscriptions may be charged and restored now
 
+        Auto-renew plans (``autoRenew``) whose term ended are not dropped: at market open the next
+        term is charged (``renewed``) or, if the balance is short, the plan lapses.
+
         Returns:
-            dict: {"restored": [(userId, scanId)], "expired": [...], "lapsed": [...]}
+            dict: {"restored": [(userId, scanId)], "expired": [...], "lapsed": [...],
+            "renewed": [(userId, scanId, price)]}
         """
-        outcome = {"restored": [], "expired": [], "lapsed": []}
+        outcome = {"restored": [], "expired": [], "lapsed": [], "renewed": []}
         today = today or PKDateUtilities.YmdStringFromDate()
         for sub in self.standingSubscriptions():
             userID, scanId = sub["userId"], sub["scannerId"]
@@ -1631,9 +1687,18 @@ class DBManager:
                             outcome["lapsed"].append((userID, scanId))
                             continue
                 elif sub["validUntil"] and sub["validUntil"] < today:
-                    self.removeScannerJob(userID, scanId)
-                    outcome["expired"].append((userID, scanId))
-                    continue
+                    if sub["autoRenew"]:
+                        if not charge:
+                            continue  # dormant until market open, when the next term is charged
+                        if not self._renewTerm(userID, scanId, sub["price"], sub["plan"], today):
+                            self.removeScannerJob(userID, scanId)
+                            outcome["lapsed"].append((userID, scanId))
+                            continue
+                        outcome["renewed"].append((userID, scanId, sub["price"]))
+                    else:
+                        self.removeScannerJob(userID, scanId)
+                        outcome["expired"].append((userID, scanId))
+                        continue
                 self._materialiseScan(userID, scanId)
                 outcome["restored"].append((userID, scanId))
             except Exception as e:  # pragma: no cover

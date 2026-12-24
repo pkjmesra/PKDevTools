@@ -277,5 +277,58 @@ def test_credits_first_charge_can_pay_for_a_later_trading_day(db):
 
 def test_restore_never_creates_a_subscription_for_a_user_without_standing_rows(db):
     fund(db, 1, 100)
-    assert db.restoreStandingSubscriptions() == {"restored": [], "expired": [], "lapsed": []}
+    assert db.restoreStandingSubscriptions() == {"restored": [], "expired": [], "lapsed": [], "renewed": []}
     assert active_view(db) == {}
+
+
+# ---------- auto-renew combined with any plan ----------
+
+@pytest.mark.parametrize("plan,days", [("DAILY", 1), ("ALL_1D", 1), ("ALL_1W", 7), ("ALL_1M", 30), ("ALL_6M", 182), ("ALL_1Y", 365)])
+def test_auto_renew_charges_the_next_term_when_the_current_one_ends(db, plan, days):
+    fund(db, 1, 1000)
+    start = ymd()
+    db.subscribeToScan(1, "X_A", 100, plan, today=start, autoRenew=True)
+    assert balance(db, 1) == 900 and db.standingSubscriptions(1)[0]["autoRenew"] is True
+    db.resetScannerJobs()
+    last = ymd(days - 1)
+    out = db.restoreStandingSubscriptions(today=last)  # still inside the first term: no charge
+    assert out["renewed"] == [] and balance(db, 1) == 900
+    first_day_after = ymd(days)
+    out = db.restoreStandingSubscriptions(today=first_day_after)
+    assert out["renewed"] == [(1, "ALL" if plan.startswith("ALL") else "X_A", 100)] and out["expired"] == []
+    assert balance(db, 1) == 800
+    assert db.standingSubscriptions(1)[0]["validUntil"] == SubscriptionPlan.validUntil(plan, first_day_after)
+    db.restoreStandingSubscriptions(today=first_day_after)  # same morning again (restart): no double charge
+    assert balance(db, 1) == 800
+
+
+def test_auto_renew_is_dormant_over_the_reset_and_charged_at_open(db):
+    fund(db, 1, 1000)
+    db.subscribeToScan(1, "x", 100, "ALL_1D", today=ymd(-1), autoRenew=True)
+    db.resetScannerJobs()  # runs for "tomorrow" without charging
+    assert balance(db, 1) == 900 and active_view(db) == {}
+    out = db.restoreStandingSubscriptions(today=ymd())
+    assert out["renewed"] == [(1, "ALL", 100)] and active_view(db) == {"ALL": ["1"]}
+
+
+def test_auto_renew_lapses_when_balance_is_short_and_without_it_the_plan_just_expires(db):
+    fund(db, 1, 120)
+    fund(db, 2, 120)
+    db.subscribeToScan(1, "x", 100, "ALL_1D", today=ymd(-3), autoRenew=True)   # 20 left: cannot renew
+    db.subscribeToScan(2, "x", 100, "ALL_1D", today=ymd(-3))                   # no auto-renew
+    out = db.restoreStandingSubscriptions(today=ymd())
+    assert out["lapsed"] == [(1, "ALL")] and out["expired"] == [(2, "ALL")] and out["renewed"] == []
+    assert balance(db, 1) == 20 and balance(db, 2) == 20  # nothing was taken
+    assert db.standingSubscriptions() == [] and active_view(db) == {}
+
+
+def test_set_auto_renew_toggles_and_credits_cannot_be_switched_off(db):
+    fund(db, 1, 1000)
+    db.subscribeToScan(1, "x", 100, "ALL_1M")
+    assert db.standingSubscriptions(1)[0]["autoRenew"] is False
+    assert db.setAutoRenew(1, "all", True) is True and db.standingSubscriptions(1)[0]["autoRenew"] is True
+    assert db.setAutoRenew(1, "ALL", False) is True and db.standingSubscriptions(1)[0]["autoRenew"] is False
+    fund(db, 2, 100)
+    db.subscribeToScan(2, "X_CR", 31, "CREDITS")
+    assert db.setAutoRenew(2, "X_CR", False) is False
+    assert db.standingSubscriptions(2)[0]["autoRenew"] is True
