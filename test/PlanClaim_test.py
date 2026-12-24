@@ -74,3 +74,22 @@ def test_grant_sets_model_without_touching_balance():
     # A longer paid model is never downgraded
     big = NS(userid=5, subscriptionmodel="22000", otpvaliduntil="2099-01-01")
     assert PKUserSusbscriptions.grantFromAlertPlans(big, db) is False
+
+
+def test_emergency_pdf_carries_a_free_claim(monkeypatch, tmp_path):
+    """The OTP PDF made for a free user holds a signed plan-0 claim (identity only, nothing premium)."""
+    from unittest.mock import patch
+    from PKDevTools.classes.DBManager import LocalOTPCache
+    monkeypatch.setenv("PK_PLAN_SIGNING_KEY", PRIV)
+    monkeypatch.setattr("PKDevTools.classes.Archiver.get_user_data_dir", lambda: str(tmp_path))
+    LocalOTPCache._instance = None
+    captured = {}
+
+    def fake_create(name, key, owner, claim=None):
+        captured["claim"] = claim
+        return False  # stop before any network/commit work
+
+    with patch("PKDevTools.classes.Pikey.PKPikey.createFile", side_effect=fake_create):
+        LocalOTPCache().generate_emergency_otp_with_pdf(77, "u")
+    status, claim = PC.verify(captured["claim"], 77, publicKeyB64=PUB)
+    assert status == PC.OK and claim["m"] == 0

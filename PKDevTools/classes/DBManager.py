@@ -200,7 +200,11 @@ class LocalOTPCache:
             # After creating the PDF, attempt to commit with retries
             pdf_filename = f"{userid}"
             print(f"[EMERGENCY-OTP] Creating PDF: {pdf_filename}")
-            if PKPikey.createFile(pdf_filename, otp, str(userid)):
+            # A free user's PDF still carries a signed claim (plan value 0, valid today): it proves
+            # who they are for the console login but grants nothing premium. None without a signing key.
+            from PKDevTools.classes import PlanClaim
+            freeClaim = PlanClaim.issue(userid, 0, PKDateUtilities.YmdStringFromDate(), [], plan="No_Subscription")
+            if PKPikey.createFile(pdf_filename, otp, str(userid), claim=freeClaim):
                 print(f"[EMERGENCY-OTP] Created emergency PDF for user {userid}")
                 default_logger().info(f"LocalOTPCache: Created emergency PDF for user {userid}")
                 
