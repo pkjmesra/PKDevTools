@@ -62,23 +62,37 @@ from PKDevTools.classes import Archiver
 from PKDevTools.classes.log import default_logger
 from PKDevTools.classes.PKDateUtilities import PKDateUtilities
 
-# Try to import PKBrokers components
+# PKBrokers is optional and heavy to import (~0.4s: pandas, pyarrow, tick processing), so it is
+# imported on first use, not at startup - the app launches faster and menus that never touch
+# live candle data never pay for it.
 _PKBROKERS_AVAILABLE = False
+_pkbrokers_checked = False
 _candle_store = None
 _data_provider = None
+get_candle_store = None
+HighPerformanceDataProvider = None
 
-try:
-    from pkbrokers.kite.inMemoryCandleStore import get_candle_store
-    from pkbrokers.kite.tickProcessor import HighPerformanceDataProvider
-    _PKBROKERS_AVAILABLE = True
-except ImportError:
-    pass
+
+def _load_pkbrokers():
+    """Import PKBrokers once; returns whether it is available."""
+    global _PKBROKERS_AVAILABLE, _pkbrokers_checked, get_candle_store, HighPerformanceDataProvider
+    if _pkbrokers_checked:
+        return _PKBROKERS_AVAILABLE
+    _pkbrokers_checked = True
+    try:
+        from pkbrokers.kite.inMemoryCandleStore import get_candle_store as _gcs
+        from pkbrokers.kite.tickProcessor import HighPerformanceDataProvider as _hpdp
+        get_candle_store, HighPerformanceDataProvider = _gcs, _hpdp
+        _PKBROKERS_AVAILABLE = True
+    except Exception:
+        pass
+    return _PKBROKERS_AVAILABLE
 
 
 def _get_candle_store():
     """Get the singleton candle store instance."""
     global _candle_store
-    if _PKBROKERS_AVAILABLE and _candle_store is None:
+    if _candle_store is None and _load_pkbrokers():
         try:
             _candle_store = get_candle_store()
         except Exception:
@@ -89,7 +103,7 @@ def _get_candle_store():
 def _get_data_provider():
     """Get the singleton data provider instance."""
     global _data_provider
-    if _PKBROKERS_AVAILABLE and _data_provider is None:
+    if _data_provider is None and _load_pkbrokers():
         try:
             _data_provider = HighPerformanceDataProvider()
         except Exception:
@@ -479,7 +493,7 @@ class PKDataProvider:
         return {
             **self.stats,
             'realtime_available': self.is_realtime_available(),
-            'pkbrokers_available': _PKBROKERS_AVAILABLE,
+            'pkbrokers_available': _load_pkbrokers(),
             'cache_size': len(self._cache),
         }
 

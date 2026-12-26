@@ -37,7 +37,15 @@ import subprocess
 import shutil
 import json
 from pathlib import Path
-from github import Github, InputGitTreeElement, GithubException
+try:
+    from github import Github, InputGitTreeElement, GithubException
+except Exception:  # PyGithub is a developer tool: a binary without it must still start
+    Github = InputGitTreeElement = None
+
+    class GithubException(Exception):
+        pass
+
+from PKDevTools.classes import RuntimeMode
 
 from PKDevTools.classes.log import default_logger
 
@@ -57,6 +65,8 @@ class Committer:
         timeout = 300
     ):
         """ """
+        if not RuntimeMode.git_available():
+            return  # developer tool: end-user binaries (and machines without git) never commit
         cwd = os.getcwd()
         if not cwd.endswith(os.sep):
             cwd = f"{cwd}{os.sep}"
@@ -89,6 +99,10 @@ class Committer:
         """
         Universal command execution that works with any command
         """
+        if str(command).lstrip().startswith("git ") and not RuntimeMode.git_available():
+            default_logger().debug(f"Skipped (git is a developer tool and is off/unavailable here): {command}")
+            return {"command": str(command).strip(), "return_code": -1, "stdout": "",
+                    "stderr": "git unavailable", "success": False} if showStatus else None
         try:
             timestamp = datetime.datetime.now(pytz.timezone('Asia/Kolkata'))
             default_logger().info(f"{timestamp} : Executing: {command}")
@@ -319,6 +333,8 @@ class GitHubCrossRepoCommitter:
         """
         Clone, modify, and commit files (more complex but flexible).
         """
+        if not RuntimeMode.git_available():
+            return False
         try:
             # Create temporary directory
             with tempfile.TemporaryDirectory() as temp_dir:
@@ -714,6 +730,8 @@ class GitHubLargeFileCommitter:
         Returns:
             dict: Result of the operation
         """
+        if not RuntimeMode.git_available():
+            return {"success": False, "error": "git is a developer tool and is unavailable/disabled here"}
         temp_dir = None
         try:
             # Create temporary directory

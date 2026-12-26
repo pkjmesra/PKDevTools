@@ -28,13 +28,17 @@ import threading
 import time
 import zipfile
 
-import git
 import requests
 
 from PKDevTools.classes import Archiver
+from PKDevTools.classes import RuntimeMode
 from PKDevTools.classes.Committer import Committer
 from PKDevTools.classes.Environment import PKEnvironment
 from PKDevTools.classes.OutputControls import OutputControls
+
+# git (GitPython) is a developer tool: never imported in a frozen end-user binary, and its absence (no git
+# executable, no GitPython) only disables backing up - it never stops the program from starting.
+git = RuntimeMode.optional_import("git")
 
 # Configurations
 DATA_DIR = f"results{os.sep}Data"  # Directory where the SQLite file is stored
@@ -81,6 +85,8 @@ def zip_sqlite_file():
 
 def commit_and_push():
     """Commit and push the zipped SQLite file to GitHub."""
+    if git is None or not RuntimeMode.git_available():
+        return  # developer tool: nothing to push from an end user's machine
     try:
         with pk_backup_restore_lock:  # Ensure thread safety
             repo = git.Repo(REPO_PATH)
@@ -119,6 +125,8 @@ def commit_and_push():
 def backup_to_github():
     """Background function to zip and push database."""
     # OutputControls().printOutput("⏳ Starting DB Cache backup ...")
+    if git is None or not RuntimeMode.git_available():
+        return
     zip_sqlite_file()
     commit_and_push()
     # OutputControls().printOutput(f"✅ Backup to {REPO_URL.split('/')[3]} completed.")
@@ -134,8 +142,11 @@ def restore_from_github():
 
 def start_backup():
     """Trigger backup as a background thread."""
+    if git is None or not RuntimeMode.git_available():
+        return None
     backup_thread = threading.Thread(target=backup_to_github, daemon=True)
     backup_thread.start()
+    return backup_thread
 
 
 def restore_backup():
