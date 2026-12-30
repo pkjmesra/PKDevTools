@@ -1542,20 +1542,26 @@ class DBManager:
             if scanId in jobs or standing is not None:
                 return "ALREADY_SUBSCRIBED", balance
             if scanId != SubscriptionPlan.ALL_SCANS:
-                # An active all-scans plan already covers this scan: never charge for it again.
+                # An active all-scans plan covers unlimited specific scan alerts at ₹ 0 extra charge
+                # so the user only receives alerts for scans they explicitly subscribe to.
                 allPlan = cursor.execute(
-                    "SELECT 1 FROM standingsubscriptions WHERE userId = ? AND scannerId = ? AND validUntil >= ?",
+                    "SELECT validUntil FROM standingsubscriptions WHERE userId = ? AND scannerId = ? AND validUntil >= ?",
                     (userID, SubscriptionPlan.ALL_SCANS, today)).fetchone()
                 if allPlan is not None:
-                    return "ALREADY_SUBSCRIBED", balance
-            if row is None or balance < charge:
+                    charge = 0
+            if charge > 0 and (row is None or balance < charge):
                 return "INSUFFICIENT_BALANCE", balance
-            charged = cursor.execute(
+            if charge > 0:
+                charged = cursor.execute(
                 "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
                 (charge, userID, charge))
-            if charged.rowcount != 1:
-                conn.rollback()
-                return "INSUFFICIENT_BALANCE", balance
+                if charged.rowcount != 1:
+                    conn.rollback()
+                    return "INSUFFICIENT_BALANCE", balance
+            elif row is None:
+                cursor.execute(
+                    "INSERT OR IGNORE INTO alertsubscriptions (userId, balance, scannerJobs) VALUES (?, 0, '')",
+                    (userID,))
             cursor.execute(self._ADD_JOB_TO_USER, (scanId, scanId, scanId, userID))
             cursor.execute(self._UPSERT_SCANNER_USER, (scanId, str(userID)))
             cursor.execute(
@@ -1618,33 +1624,48 @@ class DBManager:
         self.execute_query(self._UPSERT_SCANNER_USER, (scanId, str(userID)), commit=True)
 
     def _chargeCreditsDay(self, userID, scanId, price, day):
-        """Take one day's CREDITS charge and mark it, in one transaction. False if it cannot be paid."""
+        """Take one day's CREDITS charge atomically.
+        Returns one of: 'OK', 'ALREADY_DONE', 'INSUFFICIENT_BALANCE', 'ERROR'.
+        """
         conn = self.connection()
         try:
             cursor = conn.cursor()
+            bal_row = cursor.execute(
+                "SELECT balance FROM alertsubscriptions WHERE userId = ?", (userID,)
+            ).fetchone()
+            if price > 0 and (bal_row is None or (bal_row[0] or 0) < price):
+                return "INSUFFICIENT_BALANCE"
             marked = cursor.execute(
                 "UPDATE standingsubscriptions SET lastChargedOn = ?, chargedAt = ?, refunded = 0 "
                 "WHERE userId = ? AND scannerId = ? AND lastChargedOn != ?",
                 (day, self._chargeStamp(day), userID, scanId, day))
             if marked.rowcount != 1:
                 conn.rollback()
-                return False
-            paid = cursor.execute(
-                "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
-                (price, userID, price))
-            if paid.rowcount != 1:
-                conn.rollback()
-                return False
+                chk = cursor.execute(
+                    "SELECT lastChargedOn FROM standingsubscriptions WHERE userId = ? AND scannerId = ?",
+                    (userID, scanId),
+                ).fetchone()
+                return "ALREADY_DONE" if (chk and chk[0] == day) else "ERROR"
+            if price > 0:
+                paid = cursor.execute(
+                    "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
+                    (price, userID, price))
+                if paid.rowcount != 1:
+                    conn.rollback()
+                    return "INSUFFICIENT_BALANCE"
+            cursor.execute(
+                "UPDATE users SET otpvaliduntil = ? WHERE userid = ? AND (otpvaliduntil IS NULL OR otpvaliduntil < ?)",
+                (day, userID, day))
             conn.commit()
             self._afterCommit()
-            return True
+            return "OK"
         except Exception as e:  # pragma: no cover
             default_logger().debug(e, exc_info=True)
             try:
                 conn.rollback()
             except Exception:
                 pass
-            return False
+            return "ERROR"
 
     # ---- reversal of charges that bought no alerts --------------------------------------
     def _alertsSince(self, cursor, userID, since):
@@ -1792,7 +1813,9 @@ class DBManager:
             return False
 
     def _renewTerm(self, userID, scanId, price, plan, today):
-        """Charge the next term of an expired auto-renew plan and extend it from ``today``, atomically."""
+        """Charge the next term of an expired auto-renew plan atomically.
+        Returns one of: 'OK', 'ALREADY_DONE', 'INSUFFICIENT_BALANCE', 'ERROR'.
+        """
         conn = self.connection()
         try:
             cfg = self.getPlanConfig().get(str(plan).upper(), {})
@@ -1801,6 +1824,11 @@ class DBManager:
                 PKDateUtilities.dateFromYmdString(today), n=max(0, int(days) - 1)
             )
             cursor = conn.cursor()
+            bal_row = cursor.execute(
+                "SELECT balance FROM alertsubscriptions WHERE userId = ?", (userID,)
+            ).fetchone()
+            if price > 0 and (bal_row is None or (bal_row[0] or 0) < price):
+                return "INSUFFICIENT_BALANCE"
             extended = cursor.execute(
                 "UPDATE standingsubscriptions SET validUntil = ?, lastChargedOn = ?, chargedAt = ?, refunded = 0 "
                 "WHERE userId = ? AND scannerId = ? AND validUntil != '' AND validUntil < ?",
@@ -1808,13 +1836,18 @@ class DBManager:
                  userID, scanId, today))
             if extended.rowcount != 1:
                 conn.rollback()
-                return False
-            paid = cursor.execute(
-                "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
-                (price, userID, price))
-            if paid.rowcount != 1:
-                conn.rollback()
-                return False
+                chk = cursor.execute(
+                    "SELECT validUntil FROM standingsubscriptions WHERE userId = ? AND scannerId = ?",
+                    (userID, scanId),
+                ).fetchone()
+                return "ALREADY_DONE" if (chk and (chk[0] or "") >= today) else "ERROR"
+            if price > 0:
+                paid = cursor.execute(
+                    "UPDATE alertsubscriptions SET balance = balance - ? WHERE userId = ? AND balance >= ?",
+                    (price, userID, price))
+                if paid.rowcount != 1:
+                    conn.rollback()
+                    return "INSUFFICIENT_BALANCE"
             # Keep users.otpvaliduntil / subscriptionmodel in sync so w18 does not expire the renewed user
             from PKDevTools.classes.UserSubscriptions import PKUserSusbscriptions
             model_val = str(PKUserSusbscriptions.ALL_SCANS_MODEL_VALUE.get(str(plan).upper(), ""))
@@ -1828,14 +1861,14 @@ class DBManager:
                     (new_until, userID, new_until))
             conn.commit()
             self._afterCommit()
-            return True
+            return "OK"
         except Exception as e:  # pragma: no cover
             default_logger().debug(e, exc_info=True)
             try:
                 conn.rollback()
             except Exception:
                 pass
-            return False
+            return "ERROR"
 
     def restoreStandingSubscriptions(self, today=None, charge=True):
         """Rebuild the "active today" view from the standing subscriptions.
@@ -1866,19 +1899,26 @@ class DBManager:
                     if sub["lastChargedOn"] != today:
                         if not charge:
                             continue  # dormant until market open
-                        if not self._chargeCreditsDay(userID, scanId, sub["price"], today):
-                            self.removeScannerJob(userID, scanId)  # also removes the standing row
+                        res = self._chargeCreditsDay(userID, scanId, sub["price"], today)
+                        if res == "INSUFFICIENT_BALANCE":
+                            self.removeScannerJob(userID, scanId)
                             outcome["lapsed"].append((userID, scanId))
                             continue
+                        elif res == "ERROR":
+                            continue  # transient DB error: keep standing row and retry later
                 elif sub["validUntil"] and sub["validUntil"] < today:
                     if sub["autoRenew"]:
                         if not charge:
                             continue  # dormant until market open, when the next term is charged
-                        if not self._renewTerm(userID, scanId, sub["price"], sub["plan"], today):
+                        res = self._renewTerm(userID, scanId, sub["price"], sub["plan"], today)
+                        if res == "INSUFFICIENT_BALANCE":
                             self.removeScannerJob(userID, scanId)
                             outcome["lapsed"].append((userID, scanId))
                             continue
-                        outcome["renewed"].append((userID, scanId, sub["price"]))
+                        elif res == "ERROR":
+                            continue  # transient DB error: keep standing row and retry later
+                        if res == "OK":
+                            outcome["renewed"].append((userID, scanId, sub["price"]))
                     else:
                         self.removeScannerJob(userID, scanId)
                         outcome["expired"].append((userID, scanId))
