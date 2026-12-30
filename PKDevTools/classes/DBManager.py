@@ -567,7 +567,8 @@ class DBManager:
         """CREATE TABLE IF NOT EXISTS alertssummary(userId INTEGER, scannerId TEXT, timestamp TEXT)""",
         """CREATE TABLE IF NOT EXISTS datakeys(
                keyDate TEXT PRIMARY KEY, baseKey TEXT NOT NULL, paidKey TEXT NOT NULL, createdAt TEXT DEFAULT '')""",
-     
+        """CREATE TABLE IF NOT EXISTS planconfig(
+               plan TEXT PRIMARY KEY, price REAL, validityDays INTEGER, updatedAt TEXT DEFAULT '')""",
     )
 
     def _initOwnSqlite(self):
@@ -1794,11 +1795,16 @@ class DBManager:
         """Charge the next term of an expired auto-renew plan and extend it from ``today``, atomically."""
         conn = self.connection()
         try:
+            cfg = self.getPlanConfig().get(str(plan).upper(), {})
+            days = cfg.get("validityDays") or SubscriptionPlan.VALIDITY_DAYS.get(str(plan).upper(), 1)
+            new_until = PKDateUtilities.YmdStringFromDate(
+                PKDateUtilities.dateFromYmdString(today), n=max(0, int(days) - 1)
+            )
             cursor = conn.cursor()
             extended = cursor.execute(
                 "UPDATE standingsubscriptions SET validUntil = ?, lastChargedOn = ?, chargedAt = ?, refunded = 0 "
                 "WHERE userId = ? AND scannerId = ? AND validUntil != '' AND validUntil < ?",
-                (SubscriptionPlan.validUntil(plan, today), today, self._chargeStamp(today),
+                (new_until, today, self._chargeStamp(today),
                  userID, scanId, today))
             if extended.rowcount != 1:
                 conn.rollback()
@@ -1809,6 +1815,17 @@ class DBManager:
             if paid.rowcount != 1:
                 conn.rollback()
                 return False
+            # Keep users.otpvaliduntil / subscriptionmodel in sync so w18 does not expire the renewed user
+            from PKDevTools.classes.UserSubscriptions import PKUserSusbscriptions
+            model_val = str(PKUserSusbscriptions.ALL_SCANS_MODEL_VALUE.get(str(plan).upper(), ""))
+            if model_val:
+                cursor.execute(
+                    "UPDATE users SET subscriptionmodel = ?, otpvaliduntil = ? WHERE userid = ?",
+                    (model_val, new_until, userID))
+            else:
+                cursor.execute(
+                    "UPDATE users SET otpvaliduntil = ? WHERE userid = ? AND (otpvaliduntil IS NULL OR otpvaliduntil < ?)",
+                    (new_until, userID, new_until))
             conn.commit()
             self._afterCommit()
             return True
@@ -2014,3 +2031,164 @@ class DBManager:
             raise
         finally:
             pass  # Don't close connection - let the pool manage it
+
+    # ------------------------------------------------------------------
+    # Dynamic Plan Config (festive discounts / validity overrides) & Owner Grants
+    # ------------------------------------------------------------------
+    _planConfigSchemaReadyFor = set()
+
+    def ensurePlanConfigSchema(self):
+        key = str(self.url or self.sqlitePath or "local")
+        if key in DBManager._planConfigSchemaReadyFor:
+            return True
+        try:
+            self.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS planconfig (
+                    plan TEXT PRIMARY KEY,
+                    price REAL,
+                    validityDays INTEGER,
+                    updatedAt TEXT DEFAULT ''
+                )
+                """,
+                commit=True,
+            )
+            DBManager._planConfigSchemaReadyFor.add(key)
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not ensurePlanConfigSchema: {e}", exc_info=True)
+        return key in DBManager._planConfigSchemaReadyFor
+
+    def setPlanConfig(self, plan: str, price=None, validityDays=None) -> bool:
+        """Override price and/or validityDays for a plan (DAILY, PIPED, CREDITS, ALL_1D..ALL_1Y)."""
+        try:
+            if not self.ensurePlanConfigSchema():
+                return False
+            plan_key = str(plan).strip().upper()
+            now_iso = PKDateUtilities.currentDateTime().isoformat()
+            self.execute_query(
+                """
+                INSERT INTO planconfig (plan, price, validityDays, updatedAt)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(plan) DO UPDATE SET
+                    price = COALESCE(excluded.price, planconfig.price),
+                    validityDays = COALESCE(excluded.validityDays, planconfig.validityDays),
+                    updatedAt = excluded.updatedAt
+                """,
+                (plan_key, float(price) if price is not None else None,
+                 int(validityDays) if validityDays is not None else None, now_iso),
+                commit=True,
+            )
+            return True
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not setPlanConfig: {e}", exc_info=True)
+            return False
+
+    def resetPlanConfig(self, plan: str = None) -> bool:
+        """Clear one or all plan price/validity overrides back to defaults."""
+        try:
+            if not self.ensurePlanConfigSchema():
+                return False
+            if plan:
+                self.execute_query("DELETE FROM planconfig WHERE plan = ?", (str(plan).strip().upper(),), commit=True)
+            else:
+                self.execute_query("DELETE FROM planconfig", commit=True)
+            return True
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not resetPlanConfig: {e}", exc_info=True)
+            return False
+
+    def getPlanConfig(self) -> dict:
+        """Return ``{PLAN: {'price': float|None, 'validityDays': int|None}}``."""
+        out = {}
+        try:
+            if not self.ensurePlanConfigSchema():
+                return out
+            res = self.execute_query("SELECT plan, price, validityDays FROM planconfig")
+            for row in (res.fetchall() if res else []):
+                out[str(row[0]).upper()] = {"price": row[1], "validityDays": row[2]}
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not getPlanConfig: {e}", exc_info=True)
+        return out
+
+    def extendStandingPlan(self, extraDays: int, plan: str = None, userID: int = None) -> list:
+        """Extend validUntil by ``extraDays`` for all active subscribers of ``plan`` and/or ``userID``.
+
+        Returns list of affected userIDs.
+        """
+        affected = []
+        today = PKDateUtilities.YmdStringFromDate()
+        try:
+            if not self.ensureSubscriptionSchema():
+                return affected
+            subs = self.standingSubscriptions(userID=userID)
+            for sub in subs:
+                if plan and str(sub["plan"]).upper() != str(plan).upper():
+                    continue
+                cur_until = sub.get("validUntil") or today
+                base_date = max(cur_until, today)
+                new_until = PKDateUtilities.YmdStringFromDate(
+                    PKDateUtilities.dateFromYmdString(base_date), n=int(extraDays)
+                )
+                self.execute_query(
+                    "UPDATE standingsubscriptions SET validUntil = ? WHERE userId = ? AND scannerId = ?",
+                    (new_until, sub["userId"], sub["scannerId"]), commit=True,
+                )
+                self.execute_query(
+                    "UPDATE users SET otpvaliduntil = ? WHERE userid = ?",
+                    (new_until, sub["userId"]), commit=True,
+                )
+                affected.append(sub["userId"])
+            # Also handle users who hold a direct users.otpvaliduntil without a standingsubscriptions row
+            if userID is not None and int(userID) not in affected:
+                rows = self.getUserByID(int(userID))
+                if rows:
+                    cur_until = (rows[0].otpvaliduntil or "").strip() or today
+                    base_date = max(cur_until, today)
+                    new_until = PKDateUtilities.YmdStringFromDate(
+                        PKDateUtilities.dateFromYmdString(base_date), n=int(extraDays)
+                    )
+                    self.execute_query(
+                        "UPDATE users SET otpvaliduntil = ? WHERE userid = ?",
+                        (new_until, int(userID)), commit=True,
+                    )
+                    affected.append(int(userID))
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not extendStandingPlan: {e}", exc_info=True)
+        return list(dict.fromkeys(affected))
+
+    def grantComplimentaryPlan(self, userID: int, plan: str, validityDays: int = None, today: str = None) -> tuple:
+        """Owner giveaway: grant a premium plan with ₹ 0 charge. Returns ``(ok, validUntil)``."""
+        plan = str(plan).strip().upper()
+        today = today or PKDateUtilities.YmdStringFromDate()
+        if plan not in SubscriptionPlan.ALL:
+            return False, ""
+        try:
+            if not self.ensureSubscriptionSchema():
+                return False, ""
+            cfg = self.getPlanConfig().get(plan, {})
+            days = int(validityDays or cfg.get("validityDays") or SubscriptionPlan.VALIDITY_DAYS.get(plan, 1))
+            valid_until = PKDateUtilities.YmdStringFromDate(
+                PKDateUtilities.dateFromYmdString(today), n=max(0, days - 1)
+            )
+            from PKDevTools.classes.UserSubscriptions import PKUserSusbscriptions
+            model_val = str(PKUserSusbscriptions.ALL_SCANS_MODEL_VALUE.get(plan, 130))
+            scan_id = SubscriptionPlan.ALL_SCANS if SubscriptionPlan.isAllScansPlan(plan) else SubscriptionPlan.ALL_SCANS
+            self._materialiseScan(int(userID), scan_id)
+            self.execute_query(
+                """
+                INSERT OR REPLACE INTO standingsubscriptions
+                (userId, scannerId, plan, validUntil, lastChargedOn, price, createdOn, autoRenew, chargedAt, refunded)
+                VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0)
+                """,
+                (int(userID), scan_id, plan, valid_until, today, today, self._chargeStamp(today)),
+                commit=True,
+            )
+            self.execute_query(
+                "UPDATE users SET subscriptionmodel = ?, otpvaliduntil = ? WHERE userid = ?",
+                (model_val, valid_until, int(userID)),
+                commit=True,
+            )
+            return True, valid_until
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not grantComplimentaryPlan: {e}", exc_info=True)
+            return False, ""
