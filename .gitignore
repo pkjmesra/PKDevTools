@@ -44,6 +44,7 @@ kite/__pycache__
 *.jpg
 *.pdf
 *.txt
+!requirements.txt
 *.whl
 kite/*.txt
 *.sh
