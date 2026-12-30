@@ -38,22 +38,48 @@ class PKPikey:
         return filePath
 
     CLAIM_KEY = "/PKClaim"
+    BASE_DATA_KEY = "/PKBaseDataKey"
+    PAID_DATA_KEY = "/PKPaidDataKey"
 
-    def createFile(fileName: str, fileKey: str, owner: str, claim: str = None):
-        """Create the OTP-protected PDF. ``claim`` (PlanClaim token) is stored in its document info."""
+    def createFile(
+            fileName: str,
+            fileKey: str,
+            owner: str,
+            claim: str = None,
+            baseDataKey: str = None,
+            paidDataKey: str = None,
+        ):
+        """Create the AES-256 OTP-protected PDF carrying optional PlanClaim and data keys."""
         try:
             file = pikepdf.Pdf.new()
             if claim:
                 file.docinfo[PKPikey.CLAIM_KEY] = claim
+            if baseDataKey:
+                file.docinfo[PKPikey.BASE_DATA_KEY] = baseDataKey
+            if paidDataKey:
+                file.docinfo[PKPikey.PAID_DATA_KEY] = paidDataKey
             PKPikey.saveFile(
-    file,
-    PKPikey.savedFilePath(fileName),
-    fileKey,
-     owner)
+                    file,
+                    PKPikey.savedFilePath(fileName),
+                    fileKey,
+                    owner)
             return True
         except BaseException:
             PKPikey.removeSavedFile(fileName)
             return False
+
+    def readDataKeys(fileName: str, fileKey: str):
+        """Return ``(baseDataKey, paidDataKey)`` stored in the PDF, or ``(None, None)`` on error."""
+        try:
+            with pikepdf.Pdf.open(PKPikey.savedFilePath(fileName), password=fileKey) as pdf:
+                base_val = pdf.docinfo.get(PKPikey.BASE_DATA_KEY)
+                paid_val = pdf.docinfo.get(PKPikey.PAID_DATA_KEY)
+                return (
+                    str(base_val) if base_val is not None else None,
+                    str(paid_val) if paid_val is not None else None,
+                )
+        except BaseException:
+            return None, None
 
     def openFile(fileName: str, fileKey: str):
         try:
@@ -91,7 +117,12 @@ class PKPikey:
             file.save(
                 f"{fileName}",
                 encryption=pikepdf.Encryption(
-                    user=fileKey, owner=owner, allow=allow_key
+                    user=fileKey,
+                    owner=owner,
+                    R=6,
+                    aes=True,
+                    metadata=True,
+                    allow=allow_key,
                 ),
             )
             return True

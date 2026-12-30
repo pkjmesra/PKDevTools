@@ -31,6 +31,7 @@ except BaseException:  # pragma: no cover
         default_logger().debug("Error loading libsql - will use local database only")
     pass
 import contextlib
+import hmac
 import os
 import sqlite3
 from enum import Enum
@@ -42,7 +43,7 @@ from PKDevTools.classes import Archiver
 from PKDevTools.classes.Environment import PKEnvironment
 from PKDevTools.classes.log import default_logger
 from PKDevTools.classes.PKDateUtilities import PKDateUtilities
-
+from PKDevTools.classes.PKDataCrypto import PKDataCrypto
 
 class LocalOTPCache:
     """Local SQLite cache for OTP generation when Turso DB is unavailable.
@@ -161,10 +162,11 @@ class LocalOTPCache:
         cached = self.get_cached_user(userid)
         if cached and cached.get('totptoken'):
             try:
-                otp = str(pyotp.TOTP(
-                    cached['totptoken'],
-                    interval=int(validityIntervalInSeconds)
-                ).now())
+                cached_last = cached.get('lastotp')
+                if PKDataCrypto.isValidOTPFormat(cached_last):
+                    otp = str(cached_last).strip()
+                else:
+                    otp = PKDataCrypto.generateOTP()
                 default_logger().debug(f"LocalOTPCache: Generated OTP for user {userid} from cache")
                 return otp, cached.get('subscriptionmodel')
             except Exception as e:
@@ -191,9 +193,9 @@ class LocalOTPCache:
             
             print(f"[EMERGENCY-OTP] Generating emergency OTP for user {userid}")
             
-            # Generate new TOTP token for this user
+            # Generate new token & high-entropy alphanumeric OTP for this user
             new_token = pyotp.random_base32()
-            otp = str(pyotp.TOTP(new_token, interval=int(validityIntervalInSeconds)).now())
+            otp = PKDataCrypto.generateOTP()
             print(f"[EMERGENCY-OTP] Generated OTP: {otp[:3]}*** for user {userid}")
             
             # Create password-protected PDF
@@ -563,6 +565,9 @@ class DBManager:
                userId INTEGER PRIMARY KEY, balance REAL DEFAULT 0, scannerJobs TEXT DEFAULT '')""",
         """CREATE TABLE IF NOT EXISTS scannerjobs(scannerId TEXT PRIMARY KEY, users TEXT DEFAULT '')""",
         """CREATE TABLE IF NOT EXISTS alertssummary(userId INTEGER, scannerId TEXT, timestamp TEXT)""",
+        """CREATE TABLE IF NOT EXISTS datakeys(
+               keyDate TEXT PRIMARY KEY, baseKey TEXT NOT NULL, paidKey TEXT NOT NULL, createdAt TEXT DEFAULT '')""",
+     
     )
 
     def _initOwnSqlite(self):
@@ -707,6 +712,9 @@ class DBManager:
             >>> db.validateOTP(123, "123456")
             True
         """
+        otp_str = str(otp).strip() if otp is not None else ""
+        if not PKDataCrypto.isValidOTPFormat(otp_str):
+            return False
         token = ""
         lastOTP = ""
         otpValue = 0
@@ -717,7 +725,7 @@ class DBManager:
             if len(dbUsers) > 0:
                 token = dbUsers[0].totptoken
                 lastOTP = dbUsers[0].lastotp
-                if token is not None:
+                if token is not None and otp_str.isdigit():
                     otpValue = str(
                         pyotp.TOTP(
                             token, interval=int(validityIntervalInSeconds)).now()
@@ -738,16 +746,25 @@ class DBManager:
                 if cached and cached.get('totptoken'):
                     token = cached['totptoken']
                     lastOTP = cached.get('lastotp', '')
-                    otpValue = str(pyotp.TOTP(token, interval=int(validityIntervalInSeconds)).now())
+                    if otp_str.isdigit():
+                        otpValue = str(pyotp.TOTP(token, interval=int(validityIntervalInSeconds)).now())
                     print(f"Found user in local cache, validating OTP...")
             except Exception as cache_e:
                 print(f"Local cache lookup failed: {cache_e}")
 
         isValid = (otpValue == str(otp)) and int(otpValue) > 0
         if not isValid and len(token) > 0:
+            last_otp_str = str(lastOTP).strip() if lastOTP is not None else ""
+        isValid = bool(
+            last_otp_str
+            and last_otp_str != "0"
+            and hmac.compare_digest(otp_str, last_otp_str)
+        )
+        if not isValid and otp_str.isdigit():
+            isValid = (str(otpValue) == otp_str) and int(otpValue) > 0
+        if not isValid and otp_str.isdigit() and token and len(token) > 0:
             isValid = pyotp.TOTP(token, interval=int(validityIntervalInSeconds)).verify(
-                otp=otp, valid_window=60
-            )
+                otp=otp_str, valid_window=60)
             default_logger().debug(f"User entered OTP: {otp} did not match machine generated OTP: {otpValue} while the DB OTP was: {lastOTP} with local config interval:{validityIntervalInSeconds}")
             if not isValid and len(str(lastOTP)) > 0 and len(str(otp)) > 0:
                 isValid = (str(otp) == str(lastOTP)) or (int(otp) == int(lastOTP))
@@ -758,7 +775,7 @@ class DBManager:
             try:
                 from PKDevTools.classes.Pikey import PKPikey
                 print(f"[OTP-VALIDATE] Trying SubData PDF validation for user {userIDOrName}")
-                isValid = PKPikey.validateOTPFromSubData(str(userIDOrName), str(otp))
+                isValid = PKPikey.validateOTPFromSubData(str(userIDOrName), otp_str)
                 if isValid:
                     print(f"[OTP-VALIDATE] Successfully validated OTP from SubData PDF")
             except Exception as pdf_e:
@@ -777,10 +794,7 @@ class DBManager:
         Returns:
             tuple: (success: bool, otpValue: str) where success indicates DB update status
         """
-        otpValue = str(
-            pyotp.TOTP(user.totptoken, interval=int(
-                validityIntervalInSeconds)).now()
-        )
+        otpValue = PKDataCrypto.generateOTP()
         try:
             self.updateOTP(user.userid, otpValue, user.otpvaliduntil)
             return True, otpValue
@@ -828,18 +842,14 @@ class DBManager:
                     and PKDateUtilities.dateFromYmdString(dbUser.otpvaliduntil).date()
                     >= PKDateUtilities.currentDateTime().date()
                 )
-                otpValue = dbUser.lastotp if otpStillValid else otpValue
+                hasValidLastOtp = PKDataCrypto.isValidOTPFormat(dbUser.lastotp)
+                otpValue = str(dbUser.lastotp).strip() if (otpStillValid and hasValidLastOtp) else otpValue
                 if not retry:
                     if len(dbUsers) > 0:
                         token = dbUser.totptoken
                         if token is not None:
-                            if not otpStillValid:
-                                otpValue = str(
-                                    pyotp.TOTP(
-                                        token, interval=int(
-                                            validityIntervalInSeconds)
-                                    ).now()
-                                )
+                            if not (otpStillValid and hasValidLastOtp):
+                                otpValue = PKDataCrypto.generateOTP()
                             # Cache user data for offline fallback
                             turso_succeeded = True
                             LocalOTPCache().cache_user(dbUser)
@@ -1916,6 +1926,77 @@ class DBManager:
             print(f"Could not addAlertSummary UserID: {user_id}\n{e}")
             default_logger().debug(e, exc_info=True)
             return False
+
+    # ------------------------------------------------------------------
+    # Daily Data Encryption Keys (Base T-1 + Paid T Delta)
+    # ------------------------------------------------------------------
+    _dataKeysSchemaReadyFor = set()
+
+    def ensureDataKeysSchema(self):
+        """Create the datakeys table if missing (never alters existing tables)."""
+        key = str(self.url or self.sqlitePath or "local")
+        if key in DBManager._dataKeysSchemaReadyFor:
+            return True
+        try:
+            self.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS datakeys (
+                    keyDate TEXT PRIMARY KEY,
+                    baseKey TEXT NOT NULL,
+                    paidKey TEXT NOT NULL,
+                    createdAt TEXT DEFAULT ''
+                )
+                """,
+                commit=True,
+            )
+            DBManager._dataKeysSchemaReadyFor.add(key)
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not ensureDataKeysSchema: {e}", exc_info=True)
+        return key in DBManager._dataKeysSchemaReadyFor
+
+    def saveDataKeys(self, keyDate: str, baseKey: str, paidKey: str) -> bool:
+        """Upsert the Base (T-1) and Paid (T delta) DEKs for ``keyDate`` (YYYY-MM-DD)."""
+        try:
+            if not self.ensureDataKeysSchema():
+                return False
+            created_at = PKDateUtilities.currentDateTime().isoformat()
+            result = self.execute_query(
+                """
+                INSERT INTO datakeys (keyDate, baseKey, paidKey, createdAt)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(keyDate) DO UPDATE SET
+                    baseKey = excluded.baseKey,
+                    paidKey = excluded.paidKey,
+                    createdAt = excluded.createdAt
+                """,
+                (str(keyDate), str(baseKey), str(paidKey), created_at),
+                commit=True,
+            )
+            return bool(result is not None)
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not saveDataKeys for {keyDate}: {e}", exc_info=True)
+            return False
+
+    def getDataKeys(self, keyDate: str = None):
+        """Return ``{'date': ..., 'baseKey': ..., 'paidKey': ...}`` for ``keyDate`` or latest."""
+        try:
+            if not self.ensureDataKeysSchema():
+                return None
+            if keyDate:
+                result = self.execute_query(
+                    "SELECT keyDate, baseKey, paidKey FROM datakeys WHERE keyDate = ?",
+                    (str(keyDate),),
+                )
+            else:
+                result = self.execute_query(
+                    "SELECT keyDate, baseKey, paidKey FROM datakeys ORDER BY keyDate DESC LIMIT 1"
+                )
+            row = result.fetchone() if result else None
+            if row:
+                return {"date": row[0], "baseKey": row[1], "paidKey": row[2]}
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not getDataKeys: {e}", exc_info=True)
+        return None
 
     @contextlib.contextmanager
     def transaction(self):
