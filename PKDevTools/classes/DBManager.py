@@ -206,6 +206,8 @@ class LocalOTPCache:
             # who they are for the console login but grants nothing premium. None without a signing key.
             from PKDevTools.classes import PlanClaim
             freeClaim = PlanClaim.issue(userid, 0, PKDateUtilities.YmdStringFromDate(), [], plan="No_Subscription")
+            if freeClaim is None and PlanClaim.publicKey():
+                default_logger().warning(f"⚠️ [EMERGENCY-OTP] PK_PLAN_SIGNING_KEY is not set; emergency PDF for {userid} will be unsigned and rejected by clients!")
             if PKPikey.createFile(pdf_filename, otp, str(userid), claim=freeClaim):
                 print(f"[EMERGENCY-OTP] Created emergency PDF for user {userid}")
                 default_logger().info(f"LocalOTPCache: Created emergency PDF for user {userid}")

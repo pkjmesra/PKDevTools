@@ -62,7 +62,14 @@ def publicKey() -> str:
 
 
 def signingKey() -> str:
-    return (os.environ.get("PK_PLAN_SIGNING_KEY") or "").strip()
+    key = (os.environ.get("PK_PLAN_SIGNING_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        from PKDevTools.classes.Environment import PKEnvironment
+        return str(PKEnvironment().allSecrets.get("PK_PLAN_SIGNING_KEY") or "").strip()
+    except Exception:
+        return ""
 
 
 def generateKeyPair():
