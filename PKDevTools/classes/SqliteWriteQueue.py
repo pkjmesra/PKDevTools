@@ -206,15 +206,19 @@ class SqliteWriteQueue:
             blob = self.sync._fetchFresh(entry["path"])
             if blob is None:
                 continue
+            malformed = None
             try:
                 ops = self._decodeOps(blob)
             except MalformedQueueFile as e:
-                self._quarantine(entry, blob, e)  # can never be applied: move it out of the queue
-                continue
+                malformed = e
             except ValueError as e:
                 # Authentication failed: wrong/rotated key or altered bytes. Never move it (a correct key
                 # may still read it); leave it in place, log it, and keep applying the other files.
                 default_logger().error(f"Queue file {entry['name']} cannot be decrypted and was left in place: {e}")
+                continue
+            if malformed is not None:
+                # Handled outside the except block so the log shows no chained traceback.
+                self._quarantine(entry, blob, malformed)  # can never be applied: move it out of the queue
                 continue
             try:
                 conn.execute("BEGIN")
@@ -243,13 +247,14 @@ class SqliteWriteQueue:
         """Copy an unreadable queue file to the quarantine folder, then remove it from the queue.
 
         The copy is written first: if that fails, the queue file stays where it is."""
-        default_logger().error(f"Queue file {entry['name']} is malformed ({reason}); moved to {QUARANTINE_DIR}/")
         try:
             self.sync._putFile(f"{self.quarantineDir}/{entry['name']}", blob,
                                "Quarantine malformed DB write queue file")
         except Exception as e:
-            default_logger().error(f"Could not quarantine {entry['name']}; left in queue: {e}")
+            default_logger().error(f"Queue file {entry['name']} is malformed ({reason}) and could NOT be "
+                                   f"quarantined; left in queue: {e}")
             return
+        default_logger().error(f"Queue file {entry['name']} is malformed ({reason}); moved to {QUARANTINE_DIR}/")
         self._deleteApplied([entry])
 
     def _deleteApplied(self, entries):
