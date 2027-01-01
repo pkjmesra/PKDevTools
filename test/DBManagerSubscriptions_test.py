@@ -51,6 +51,16 @@ def no_settlement(monkeypatch):
     monkeypatch.setattr(DBManager, "refundUnalertedCharges", lambda self, today=None: [])
 
 
+REAL_IS_TRADING_DAY = DBManager._isTradingDay      # captured before any test patches it
+
+
+@pytest.fixture(autouse=True)
+def every_day_is_a_trading_day(monkeypatch):
+    """The older tests use dates relative to today, which may be a weekend or holiday when they run.
+    The trading-day rule has its own tests (which restore the real check) further down."""
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(lambda ymd: True))
+
+
 def ymd(n=0):
     return PKDateUtilities.YmdStringFromDate(n=n)
 
@@ -292,7 +302,7 @@ def test_credits_first_charge_can_pay_for_a_later_trading_day(db):
 
 def test_restore_never_creates_a_subscription_for_a_user_without_standing_rows(db):
     fund(db, 1, 100)
-    assert db.restoreStandingSubscriptions() == {"restored": [], "expired": [], "lapsed": [], "renewed": []}
+    assert db.restoreStandingSubscriptions() == {"restored": [], "expired": [], "lapsed": [], "renewed": [], "failed": []}
     assert active_view(db) == {}
 
 
@@ -502,3 +512,195 @@ def test_owner_validity_override_applies_to_new_purchases(db):
     start = ymd()
     assert db.subscribeToScan(1, "x", 500, "ALL_1W", today=start) == ("SUBSCRIBED", 4500)
     assert db.standingSubscriptions(1)[0]["validUntil"] == ymd(9)   # 10 days inclusive, not the default 7
+
+
+# ---- charging only happens on market days -------------------------------------------------------
+@pytest.fixture
+def real_trading_day_rule(monkeypatch):
+    """Weekday rule for real; no holiday list (it would need the network)."""
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(REAL_IS_TRADING_DAY))
+    monkeypatch.setattr(DBManager, "_localHolidayDates", staticmethod(lambda: None))   # no file: network path
+    monkeypatch.setattr(PKDateUtilities, "isHoliday", staticmethod(lambda d=None: (False, None)))
+
+
+FRI, SAT, SUN, MON = "2027-01-08", "2027-01-09", "2027-01-10", "2027-01-11"
+
+
+@pytest.mark.parametrize("plan,scan", [("CREDITS", "X_12_7_4"), ("ALL_1D", "ALL"), ("DAILY", "X_1")])
+def test_weekend_never_charges_an_auto_renew_plan_and_monday_charges_once(db, no_settlement, real_trading_day_rule, plan, scan):
+    fund(db, 1, 1000)
+    assert db.subscribeToScan(1, scan, 100, plan, today=FRI, autoRenew=True,
+                              chargedFor=FRI if plan == "CREDITS" else None)[0] == "SUBSCRIBED"
+    balance = db.alertsForUser(1).balance
+    for day in (SAT, SUN):
+        out = db.restoreStandingSubscriptions(today=day, charge=True)
+        assert out["renewed"] == [] and out["lapsed"] == []
+        assert db.alertsForUser(1).balance == balance          # nothing taken on a weekend
+        assert len(db.standingSubscriptions(1)) == 1           # and the plan is still there
+    out = db.restoreStandingSubscriptions(today=MON, charge=True)
+    assert out["lapsed"] == [] and out["expired"] == []
+    assert db.alertsForUser(1).balance == balance - 100        # exactly one day, on the market day
+    db.restoreStandingSubscriptions(today=MON, charge=True)    # bot restart the same morning
+    assert db.alertsForUser(1).balance == balance - 100
+
+
+def test_a_short_balance_over_a_weekend_no_longer_lapses_the_plan(db, no_settlement, real_trading_day_rule):
+    """The reported bug: 3 calendar-day charges (Sat, Sun, Mon) against a balance that covers 2 market days."""
+    fund(db, 1, 250)
+    assert db.subscribeToScan(1, "X_12_7_4", 100, "CREDITS", today=FRI, autoRenew=True, chargedFor=FRI)[0] == "SUBSCRIBED"
+    for day in (SAT, SUN, MON):
+        out = db.restoreStandingSubscriptions(today=day, charge=True)
+        assert out["lapsed"] == []
+    assert [s["scannerId"] for s in db.standingSubscriptions(1)] == ["X_12_7_4"]
+    assert db.alertsForUser(1).balance == 50                   # Fri + Mon only
+
+
+def test_holiday_is_not_a_charging_day(db, no_settlement, monkeypatch):
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(REAL_IS_TRADING_DAY))
+    monkeypatch.setattr(DBManager, "_localHolidayDates", staticmethod(lambda: None))
+    monkeypatch.setattr(PKDateUtilities, "isHoliday", staticmethod(lambda d=None: (True, "Republic Day")))
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "ALL", 100, "ALL_1D", today=FRI, autoRenew=True)
+    assert db.restoreStandingSubscriptions(today=MON, charge=True)["renewed"] == []
+    assert db.alertsForUser(1).balance == 400
+
+
+def test_unreadable_holiday_list_does_not_stop_a_weekday_charge(db, no_settlement, monkeypatch):
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(REAL_IS_TRADING_DAY))
+    monkeypatch.setattr(DBManager, "_localHolidayDates", staticmethod(lambda: None))
+    def boom(d=None):
+        raise RuntimeError("no network")
+    monkeypatch.setattr(PKDateUtilities, "isHoliday", staticmethod(boom))
+    assert DBManager._isTradingDay(MON) is True
+    assert DBManager._isTradingDay(SAT) is False
+
+
+# ---- NSE holidays from the checked-out nse-holidays.json ---------------------------------------
+def _write_holidays(root, dates):
+    import json
+    d = root / ".github" / "dependencies"
+    d.mkdir(parents=True)
+    (d / "nse-holidays.json").write_text(json.dumps(
+        {"CM": [{"tradingDate": x, "weekDay": "", "description": "t", "morning_session": None,
+                 "evening_session": None, "Sr_no": i} for i, x in enumerate(dates, 1)],
+         "CM2026": [{"tradingDate": "11-Jan-2027"}]}))          # other keys must be ignored
+
+
+@pytest.fixture
+def holiday_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(REAL_IS_TRADING_DAY))
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv(DBManager.HOLIDAYS_FILE_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)
+    def network_must_not_be_used(d=None):
+        raise AssertionError("the network holiday list was used although the file exists")
+    monkeypatch.setattr(PKDateUtilities, "isHoliday", staticmethod(network_must_not_be_used))
+    return tmp_path
+
+
+def test_holiday_in_the_checked_out_file_is_not_a_trading_day(holiday_file):
+    _write_holidays(holiday_file, ["12-Jan-2027", "26-Jan-2027"])
+    assert DBManager._isTradingDay("2027-01-12") is False      # Tuesday, listed
+    assert DBManager._isTradingDay("2027-01-26") is False
+    assert DBManager._isTradingDay("2027-01-13") is True       # Wednesday, not listed
+    assert DBManager._isTradingDay("2027-01-11") is True       # only in CM2026, which is ignored
+    assert DBManager._isTradingDay("2027-01-16") is False      # Saturday
+
+
+def test_charging_skips_a_holiday_from_the_file_and_resumes_next_day(db, no_settlement, holiday_file):
+    _write_holidays(holiday_file, [MON_HOLIDAY := "11-Jan-2027"])
+    fund(db, 1, 500)
+    db.subscribeToScan(1, "ALL", 100, "ALL_1D", today=FRI, autoRenew=True)
+    assert db.restoreStandingSubscriptions(today="2027-01-11", charge=True)["renewed"] == []
+    assert db.alertsForUser(1).balance == 400
+    assert db.restoreStandingSubscriptions(today="2027-01-12", charge=True)["renewed"] == [(1, "ALL", 100)]
+    assert db.alertsForUser(1).balance == 300
+
+
+def test_holidays_file_location_can_be_given_by_environment(tmp_path, monkeypatch):
+    import json
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "elsewhere.json"
+    f.write_text(json.dumps({"CM": [{"tradingDate": "14-Jan-2027"}]}))
+    monkeypatch.setenv(DBManager.HOLIDAYS_FILE_ENV, str(f))
+    assert DBManager._localHolidayDates() == {"2027-01-14"}
+
+
+def test_missing_or_broken_file_falls_back_to_the_network_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(DBManager, "_isTradingDay", staticmethod(REAL_IS_TRADING_DAY))
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv(DBManager.HOLIDAYS_FILE_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(PKDateUtilities, "isHoliday", staticmethod(lambda d=None: (True, "Network holiday")))
+    assert DBManager._localHolidayDates() is None
+    assert DBManager._isTradingDay("2027-01-12") is False      # decided by the network list
+    (tmp_path / ".github" / "dependencies").mkdir(parents=True)
+    (tmp_path / ".github" / "dependencies" / "nse-holidays.json").write_text("{not json")
+    assert DBManager._localHolidayDates() is None
+    assert DBManager._isTradingDay("2027-01-12") is False
+
+
+# ---- a transient error is reported, never silently dropped -------------------------------------
+def test_a_transient_error_is_reported_and_the_next_call_renews_exactly_once(db, no_settlement, monkeypatch):
+    fund(db, 1, 1000)
+    db.subscribeToScan(1, "ALL", 100, "ALL_1D", today=FRI, autoRenew=True)
+    real, calls = DBManager._renewTerm, {"n": 0}
+
+    def flaky(self, *a, **k):            # _renewTerm turns a DB error into "ERROR"
+        calls["n"] += 1
+        return "ERROR" if calls["n"] == 1 else real(self, *a, **k)
+    monkeypatch.setattr(DBManager, "_renewTerm", flaky)
+    first = db.restoreStandingSubscriptions(today=MON, charge=True)
+    assert first["failed"] == [(1, "ALL")] and first["renewed"] == []      # visible, not "nothing to do"
+    assert db.alertsForUser(1).balance == 900                              # untouched, still subscribed
+    assert len(db.standingSubscriptions(1)) == 1
+    second = db.restoreStandingSubscriptions(today=MON, charge=True)
+    assert second["failed"] == [] and second["renewed"] == [(1, "ALL", 100)]
+    assert db.alertsForUser(1).balance == 800
+    third = db.restoreStandingSubscriptions(today=MON, charge=True)        # and never twice
+    assert third["renewed"] == [] and db.alertsForUser(1).balance == 800
+
+
+def test_an_unexpected_exception_for_one_user_does_not_stop_the_others(db, no_settlement, monkeypatch):
+    fund(db, 1, 1000)
+    fund(db, 2, 1000)
+    db.subscribeToScan(1, "ALL", 100, "ALL_1D", today=FRI, autoRenew=True)
+    db.subscribeToScan(2, "ALL", 100, "ALL_1D", today=FRI, autoRenew=True)
+    real = DBManager._renewTerm
+
+    def boom(self, userID, *a, **k):
+        if userID == 1:
+            raise RuntimeError("database is locked")
+        return real(self, userID, *a, **k)
+    monkeypatch.setattr(DBManager, "_renewTerm", boom)
+    out = db.restoreStandingSubscriptions(today=MON, charge=True)
+    assert out["failed"] == [(1, "ALL")]
+    assert out["renewed"] == [(2, "ALL", 100)]
+
+
+# ---- the charging helpers report a database error instead of crashing ----------------------------
+class _BrokenCursorConn:
+    """A connection whose cursor() fails, like a locked or dropped database."""
+    def __init__(self, real):
+        self._real = real
+
+    def cursor(self):
+        raise RuntimeError("database is locked")
+
+    def rollback(self):
+        self._real.rollback()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize("call", [
+    lambda d: d._chargeCreditsDay(1, "X_1", 100, MON),
+    lambda d: d._renewTerm(1, "ALL", 100, "ALL_1D", MON),
+])
+def test_charging_helpers_return_error_on_a_database_failure(db, conn, call, caplog):
+    fund(db, 1, 500)
+    db.conn = _BrokenCursorConn(conn)
+    with caplog.at_level("WARNING"):
+        assert call(db) == "ERROR"            # used to be a NameError in the except block
+    assert db.alertsForUser is not None       # the manager is still usable

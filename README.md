@@ -288,6 +288,12 @@ db.standingSubscriptions(12345)                    # active multi-day plans
 db.resetScannerJobs()                              # daily reset; keeps unexpired ALL_* packages
 db.setAutoRenew(12345, 'ALL', True)                # any plan except CREDITS (always renews); subscribeToScan(..., autoRenew=True) too
 db.restoreStandingSubscriptions(charge=True)       # at market open: re-enable plans, charge CREDITS one day, lapse/expire
+# charge=True is ignored (treated as False) on a weekend or exchange holiday: credits days and auto-renew
+# terms are only ever charged on market days, so a balance is never drained over a weekend.
+# Holidays are read from the checked-out .github/dependencies/nse-holidays.json (CM list, kept current by
+# PKNSETools; or $PK_NSE_HOLIDAYS_FILE); only if no file is readable is the network copy used.
+# The result has a "failed" list: subscriptions that hit a transient DB error and were left untouched. Call
+# again until it is empty (the bot does, once a minute) - they are never silently skipped.
 db.cancelScanSubscription(12345, 'X_12_23')       # unsubscribe; charge reversed once if no alert was sent and it was the only subscription
 db.refundUnalertedCharges()                        # after the close: reverse one-day charges of users with no alert that day (also run by resetScannerJobs)
 

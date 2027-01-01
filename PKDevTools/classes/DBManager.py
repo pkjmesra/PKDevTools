@@ -1832,7 +1832,8 @@ class DBManager:
             conn.commit()
             self._afterCommit()
             return "OK"
-        except Exception as e:  # pragma: no cover
+        except Exception as e:
+            default_logger().warning(f"_chargeCreditsDay failed for UserID {userID}, {scanId}: {e}")
             default_logger().debug(e, exc_info=True)
             try:
                 conn.rollback()
@@ -2035,13 +2036,79 @@ class DBManager:
             conn.commit()
             self._afterCommit()
             return "OK"
-        except Exception as e:  # pragma: no cover
+        except Exception as e:
+            default_logger().warning(f"_renewTerm failed for UserID {userID}, {scanId}: {e}")
             default_logger().debug(e, exc_info=True)
             try:
                 conn.rollback()
             except Exception:
                 pass
             return "ERROR"
+
+    HOLIDAYS_FILE_ENV = "PK_NSE_HOLIDAYS_FILE"
+    HOLIDAYS_RELATIVE = os.path.join(".github", "dependencies", "nse-holidays.json")
+
+    @staticmethod
+    def _localHolidayDates():
+        """Capital-market holidays ('YYYY-MM-DD') from the checked-out ``nse-holidays.json``
+        (the file PKNSETools keeps up to date), or None if there is no readable copy.
+
+        Looked up in $PK_NSE_HOLIDAYS_FILE, then ``.github/dependencies/`` under the current
+        directory, $GITHUB_WORKSPACE and their parents - so workflows and the bot need no network.
+        """
+        import json
+        from datetime import datetime
+        candidates = []
+        override = os.environ.get(DBManager.HOLIDAYS_FILE_ENV)
+        if override:
+            candidates.append(override)
+        roots = [os.getcwd(), os.environ.get("GITHUB_WORKSPACE") or ""]
+        for root in roots:
+            root = os.path.abspath(root) if root else ""
+            for _ in range(4):
+                if not root:
+                    break
+                candidates.append(os.path.join(root, DBManager.HOLIDAYS_RELATIVE))
+                parent = os.path.dirname(root)
+                if parent == root:
+                    break
+                root = parent
+        for path in candidates:
+            try:
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8") as f:
+                    entries = json.load(f)["CM"]   # CM = Capital Markets
+                return {datetime.strptime(str(e["tradingDate"]), "%d-%b-%Y").strftime("%Y-%m-%d")
+                        for e in entries}
+            except Exception as e:
+                default_logger().debug(f"Unreadable holidays file {path}: {e}")
+        return None
+
+    @staticmethod
+    def _isTradingDay(ymd):
+        """True on a weekday that is not an NSE holiday.
+
+        A weekend is certain. Holidays come from the checked-out ``nse-holidays.json`` first; only
+        without that file is the network copy tried. If neither can be read the weekday is treated
+        as a trading day (charging is then only as early as before, never later than market open).
+        """
+        try:
+            day = PKDateUtilities.dateFromYmdString(ymd)
+            if day.weekday() > 4:
+                return False
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            return True
+        local = DBManager._localHolidayDates()
+        if local is not None:
+            return str(ymd)[:10] not in local
+        try:
+            holiday, _ = PKDateUtilities.isHoliday(day)
+            return not holiday
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            return True
 
     def restoreStandingSubscriptions(self, today=None, charge=True):
         """Rebuild the "active today" view from the standing subscriptions.
@@ -2056,15 +2123,23 @@ class DBManager:
             today (str, optional): YYYY-MM-DD the view is being built for (default today, IST)
             charge (bool): Whether CREDITS subscriptions may be charged and restored now
 
+        ``charge`` is ignored (treated as False) when ``today`` is a weekend or exchange holiday.
+
         Auto-renew plans (``autoRenew``) whose term ended are not dropped: at market open the next
         term is charged (``renewed``) or, if the balance is short, the plan lapses.
 
         Returns:
             dict: {"restored": [(userId, scanId)], "expired": [...], "lapsed": [...],
-            "renewed": [(userId, scanId, price)]}
+            "renewed": [(userId, scanId, price)], "failed": [(userId, scanId)]}. ``failed`` lists
+            subscriptions that hit a transient error and are untouched: call again until it is empty.
         """
-        outcome = {"restored": [], "expired": [], "lapsed": [], "renewed": []}
+        outcome = {"restored": [], "expired": [], "lapsed": [], "renewed": [], "failed": []}
         today = today or PKDateUtilities.YmdStringFromDate()
+        # Plans are paid per MARKET day. A weekend or exchange holiday must never charge a credits
+        # day or renew a term (it used to drain balances until the plan lapsed); the next trading
+        # day does the charging.
+        if charge and not self._isTradingDay(today):
+            charge = False
         for sub in self.standingSubscriptions():
             userID, scanId = sub["userId"], sub["scannerId"]
             try:
@@ -2078,7 +2153,8 @@ class DBManager:
                             outcome["lapsed"].append((userID, scanId))
                             continue
                         elif res == "ERROR":
-                            continue  # transient DB error: keep standing row and retry later
+                            self._noteRestoreFailure(outcome, userID, scanId, "charging a credits day")
+                            continue  # transient DB error: keep standing row; the caller retries
                 elif sub["validUntil"] and sub["validUntil"] < today:
                     if sub["autoRenew"]:
                         if not charge:
@@ -2089,7 +2165,8 @@ class DBManager:
                             outcome["lapsed"].append((userID, scanId))
                             continue
                         elif res == "ERROR":
-                            continue  # transient DB error: keep standing row and retry later
+                            self._noteRestoreFailure(outcome, userID, scanId, "renewing the next term")
+                            continue  # transient DB error: keep standing row; the caller retries
                         if res == "OK":
                             outcome["renewed"].append((userID, scanId, sub["price"]))
                     else:
@@ -2098,10 +2175,18 @@ class DBManager:
                         continue
                 self._materialiseScan(userID, scanId)
                 outcome["restored"].append((userID, scanId))
-            except Exception as e:  # pragma: no cover
-                print(f"Could not restore {scanId} for UserID: {userID}\n{e}")
-                default_logger().debug(e, exc_info=True)
+            except Exception as e:
+                self._noteRestoreFailure(outcome, userID, scanId, f"restoring ({e})")
         return outcome
+
+    @staticmethod
+    def _noteRestoreFailure(outcome, userID, scanId, what):
+        """A subscription could not be processed right now. Record it so the caller knows the day is
+        NOT done (it used to be dropped silently: the user then got no alerts and no notice)."""
+        outcome.setdefault("failed", []).append((userID, scanId))
+        message = f"Could not finish {what} for {scanId} of UserID {userID}; it will be retried"
+        print(message)
+        default_logger().warning(message)
 
     def getPayingUsers(self):
         """Retrieve all users with active subscriptions or positive balance.
