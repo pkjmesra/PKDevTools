@@ -27,109 +27,39 @@ from unittest.mock import patch
 
 import pytest
 
-from PKDevTools.classes.Fetcher import fetcher
-from PKDevTools.classes.Telegram import get_secrets
 from PKDevTools.classes.WorkflowManager import run_workflow
+
+POSTDATA = '{"ref":"main","inputs":{"user":"user","params":"options","name":"command"}}'
+URL = "https://api.github.com/repos/pkjmesra/PKTools/actions/workflows/w13-workflow-backtest_generic.yml/dispatches"
 
 
 @pytest.fixture
-def mock_fetcher():
-    with patch.object(fetcher, "postURL") as mock_postURL:
-        yield mock_postURL
+def mock_post(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    with patch("PKDevTools.classes.WorkflowManager.requests.post") as post:
+        yield post
 
 
-def test_run_workflow_positive(mock_fetcher):
-    mock_fetcher.return_value.status_code = 204
-    _, _, _, ghp_token = get_secrets()
-    result = run_workflow(
-        "command",
-        "user",
-        "options",
-        "w13-workflow-backtest_generic.yml",
-        "main",
-        "pkjmesra",
-        "PKTools",
-    )
-    assert result == mock_fetcher.return_value
-    mock_fetcher.assert_called_once_with(
-        "https://api.github.com/repos/pkjmesra/PKTools/actions/workflows/w13-workflow-backtest_generic.yml/dispatches",
-        data='{"ref":"main","inputs":{"user":"user","params":"options","name":"command"}}',
+@pytest.mark.parametrize("status", [204, 400, 200])
+def test_run_workflow_posts_the_dispatch_and_returns_the_response(mock_post, status, capsys):
+    mock_post.return_value.status_code = status
+    result = run_workflow("w13-workflow-backtest_generic.yml", POSTDATA, "pkjmesra", "PKTools")
+    assert result == mock_post.return_value
+    mock_post.assert_called_once_with(
+        URL,
+        data=POSTDATA,
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + ghp_token,
+            "Authorization": "Bearer test-token",
             "Content-Type": "application/json",
         },
+        timeout=4,
     )
+    out = capsys.readouterr().out
+    assert ("Triggered" in out) == (status == 204)
 
 
-def test_run_workflow_negative(mock_fetcher):
-    mock_fetcher.return_value.status_code = 400
-    _, _, _, ghp_token = get_secrets()
-    result = run_workflow(
-        "command",
-        "user",
-        "options",
-        "w13-workflow-backtest_generic.yml",
-        "main",
-        "pkjmesra",
-        "PKTools",
-    )
-    assert result == mock_fetcher.return_value
-    mock_fetcher.assert_called_once_with(
-        "https://api.github.com/repos/pkjmesra/PKTools/actions/workflows/w13-workflow-backtest_generic.yml/dispatches",
-        data='{"ref":"main","inputs":{"user":"user","params":"options","name":"command"}}',
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + ghp_token,
-            "Content-Type": "application/json",
-        },
-    )
-
-
-def test_run_workflow_edge(mock_fetcher):
-    mock_fetcher.return_value.status_code = 200
-    _, _, _, ghp_token = get_secrets()
-    result = run_workflow(
-        "command",
-        "user",
-        "options",
-        "w13-workflow-backtest_generic.yml",
-        "main",
-        "pkjmesra",
-        "PKTools",
-    )
-    assert result == mock_fetcher.return_value
-    mock_fetcher.assert_called_once_with(
-        "https://api.github.com/repos/pkjmesra/PKTools/actions/workflows/w13-workflow-backtest_generic.yml/dispatches",
-        data='{"ref":"main","inputs":{"user":"user","params":"options","name":"command"}}',
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + ghp_token,
-            "Content-Type": "application/json",
-        },
-    )
-
-
-def test_run_workflow_error(mock_fetcher):
-    _, _, _, ghp_token = get_secrets()
-    mock_fetcher.side_effect = Exception("Error")
+def test_run_workflow_propagates_network_errors(mock_post):
+    mock_post.side_effect = Exception("Error")
     with pytest.raises(Exception):
-        result = run_workflow(
-            "command",
-            "user",
-            "options",
-            "w13-workflow-backtest_generic.yml",
-            "main",
-            "pkjmesra",
-            "PKTools",
-        )
-        assert result == mock_fetcher.side_effect
-        mock_fetcher.assert_called_once_with(
-            "https://api.github.com/repos/pkjmesra/PKTools/actions/workflows/w13-workflow-backtest_generic.yml/dispatches",
-            data='{"ref":"main","inputs":{"user":"user","params":"options","name":"command"}}',
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": "Bearer " + ghp_token,
-                "Content-Type": "application/json",
-            },
-        )
+        run_workflow("w13-workflow-backtest_generic.yml", POSTDATA, "pkjmesra", "PKTools")

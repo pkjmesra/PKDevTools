@@ -54,3 +54,45 @@ def test_probe_is_cached_per_process():
     with patch.object(DBManager, "_tursoReachable", return_value=True) as probe:
         DBManager.provider(); DBManager.provider()
     assert probe.call_count == 1
+
+
+def test_recent_paid_keys_returns_newest_first_map(tmp_path, monkeypatch):
+    import sqlite3
+    db = DBManager.__new__(DBManager)
+    db.sqlitePath = str(tmp_path / "k.db")
+    con = sqlite3.connect(db.sqlitePath, check_same_thread=False)
+    con.execute("CREATE TABLE datakeys(keyDate TEXT PRIMARY KEY, baseKey TEXT, paidKey TEXT, createdAt TEXT)")
+    con.executemany("INSERT INTO datakeys VALUES (?,?,?,'')",
+                    [("2026-12-30", "b1", "p1"), ("2026-12-31", "b2", "p2"), ("2027-01-01", "b3", "p3")])
+    con.commit()
+    db.conn = con
+    db.connection = lambda: con
+    db.ensureDataKeysSchema = lambda: True
+    db.execute_query = lambda q, p=None, commit=False: con.execute(q, p or ())
+    assert db.getRecentPaidKeys(2) == {"2027-01-01": "p3", "2026-12-31": "p2"}
+
+
+def test_purge_old_alertlog_keeps_only_the_last_three_months():
+    import sqlite3
+    from PKDevTools.classes.DBManager import DBManager
+
+    class _Db(DBManager):
+        def __init__(self, conn):
+            self.libsql_available = False
+            self.url = self.token = None
+            self.conn = conn
+
+        def connection(self):
+            return self.conn
+
+    c = sqlite3.connect(":memory:")
+    c.execute("CREATE TABLE alertlog(id INTEGER PRIMARY KEY, runDate TEXT)")
+    c.executemany("INSERT INTO alertlog(runDate) VALUES (?)",
+                  [("2026-09-30",), ("2026-10-01",), ("2026-12-31",)])
+    db = _Db(c)
+    assert db._monthsBefore("2027-01-01", 3) == "2026-10-01"
+    assert db._monthsBefore("2027-05-31", 3) == "2027-02-28"     # clamped to month end
+    assert db.purgeOldAlertLog(today="2027-01-01") == 1          # only 2026-09-30 is older than the cutoff
+    assert [r[0] for r in c.execute("SELECT runDate FROM alertlog ORDER BY runDate")] == ["2026-10-01", "2026-12-31"]
+    c.execute("DROP TABLE alertlog")
+    assert db.purgeOldAlertLog(today="2027-01-01") == 0          # missing table never raises

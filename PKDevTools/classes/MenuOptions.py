@@ -97,7 +97,7 @@ class menu:
 
 # This Class manages application menus
 class menus:
-    def __init__(self, menuDictionaryList):
+    def __init__(self, menuDictionaryList=None):
         self.level = 0
         self.menuDict = {}
         if menuDictionaryList is None:

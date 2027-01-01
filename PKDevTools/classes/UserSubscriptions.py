@@ -43,26 +43,27 @@ class PKSubscriptionModel(Enum):
 
 class PKUserSusbscriptions:
     @classmethod
-    def subscriptionModelFromValue(self, subValue):
-        try:
-            model = PKSubscriptionModel(int(subValue))
-        except ValueError:
-            from PKDevTools.classes.log import default_logger
-            default_logger().debug(f"Value error for subscription model value: {subValue}")
-            models = [
-                int(x)
-                for x in list(PKUserSusbscriptions().subscriptionValueKeyPairs.keys())
-            ]
-            import bisect
+    def subscriptionModelFromValue(self, subValue, dbManager=None):
+        """Best model for an amount paid/entered: exact live price first, else the dearest model it covers.
 
-            models.sort()  # Ensure the list is sorted
-            idx = bisect.bisect_right(models, int(subValue)) - 1
-            modelValue = models[idx] if idx >= 0 else 0
-            print(f"The best model for {subValue} was found to be {modelValue}")
-            model = PKSubscriptionModel(modelValue)
-        except Exception as e:
-            pass
-        return model
+        Uses the owner's current planconfig prices, so a price change applies to payments at once.
+        No paid model matches -> No_Subscription.
+        """
+        try:
+            amount = float(subValue)
+        except (TypeError, ValueError):
+            return PKSubscriptionModel.No_Subscription
+        prices = self.livePrices(dbManager)
+        paid = [(p, m) for m, p in prices.items() if m != PKSubscriptionModel.No_Subscription]
+        for price, model in paid:
+            if float(price) == amount:
+                return model
+        covered = [(p, m) for p, m in paid if float(p) <= amount]
+        if not covered:
+            return PKSubscriptionModel.No_Subscription
+        best = max(covered, key=lambda pm: (float(pm[0]), pm[1].value))[1]
+        print(f"The best model for {subValue} was found to be {best.value}")
+        return best
 
     @classmethod
     def updateSubscriptions(self):
@@ -110,6 +111,49 @@ class PKUserSusbscriptions:
         PKUserSusbscriptions.updateUserSubscription(user, dbManager)
 
     ALL_SCANS_MODEL_VALUE = {"ALL_1D": 130, "ALL_1W": 600, "ALL_1M": 2000, "ALL_6M": 11000, "ALL_1Y": 22000}
+
+    # plan-config key that sets each model's price/validity. The model's enum VALUE stays its fixed id
+    # (what users.subscriptionmodel stores); only the price a user is shown/charged follows planconfig.
+    MODEL_PLAN_KEY = {
+        "One_Reg_Scan_Alerts_1_Day": "DAILY", "One_Piped_Scan_Alerts_1_Day": "PIPED",
+        "All_Scans_1_Day": "ALL_1D", "All_Scans_1_Week": "ALL_1W", "All_Scans_1_Month": "ALL_1M",
+        "All_Scans_6_Months": "ALL_6M", "All_Scans_1_Year": "ALL_1Y",
+    }
+    DEFAULT_VALIDITY_DAYS = {"DAILY": 1, "PIPED": 1, "ALL_1D": 1, "ALL_1W": 7, "ALL_1M": 30, "ALL_6M": 182, "ALL_1Y": 365}
+
+    @classmethod
+    def _planConfig(self, dbManager=None):
+        """The owner's live planconfig overrides ({} when the DB cannot be read: defaults apply)."""
+        try:
+            return (dbManager or DBManager()).getPlanConfig() or {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def livePrices(self, dbManager=None, planConfig=None):
+        """``{PKSubscriptionModel: price}`` with the owner's planconfig overrides applied, read now."""
+        cfg = planConfig if planConfig is not None else self._planConfig(dbManager)
+        prices = {}
+        for model in PKSubscriptionModel:
+            if model == PKSubscriptionModel.No_Subscription:
+                prices[model] = 0
+                continue
+            override = (cfg.get(self.MODEL_PLAN_KEY[model.name]) or {}).get("price")
+            prices[model] = override if override is not None else model.value
+        return prices
+
+    @classmethod
+    def liveValidityDays(self, model, dbManager=None, planConfig=None):
+        """Validity in days of ``model`` honouring the owner's planconfig override."""
+        cfg = planConfig if planConfig is not None else self._planConfig(dbManager)
+        key = self.MODEL_PLAN_KEY.get(model.name)
+        override = (cfg.get(key) or {}).get("validityDays") if key else None
+        return int(override) if override else self.DEFAULT_VALIDITY_DAYS.get(key, 1)
+
+    @staticmethod
+    def formatPrice(price):
+        price = float(price)
+        return str(int(price)) if price == int(price) else f"{price:g}"
 
     @classmethod
     def alertEntitlement(self, user: PKUser, dbManager: DBManager, today=None):
@@ -315,16 +359,9 @@ class PKUserSusbscriptions:
 
     @property
     def subscriptionKeyValuePairs(self):
-        return {
-            f"{PKSubscriptionModel.No_Subscription.name}": f"{str(PKSubscriptionModel.No_Subscription.value)}",
-            f"{PKSubscriptionModel.One_Reg_Scan_Alerts_1_Day.name}": f"{str(PKSubscriptionModel.One_Reg_Scan_Alerts_1_Day.value)}",
-            f"{PKSubscriptionModel.One_Piped_Scan_Alerts_1_Day.name}": f"{str(PKSubscriptionModel.One_Piped_Scan_Alerts_1_Day.value)}",
-            f"{PKSubscriptionModel.All_Scans_1_Day.name}": f"{str(PKSubscriptionModel.All_Scans_1_Day.value)}",
-            f"{PKSubscriptionModel.All_Scans_1_Week.name}": f"{str(PKSubscriptionModel.All_Scans_1_Week.value)}",
-            f"{PKSubscriptionModel.All_Scans_1_Month.name}": f"{str(PKSubscriptionModel.All_Scans_1_Month.value)}",
-            f"{PKSubscriptionModel.All_Scans_6_Months.name}": f"{str(PKSubscriptionModel.All_Scans_6_Months.value)}",
-            f"{PKSubscriptionModel.All_Scans_1_Year.name}": f"{str(PKSubscriptionModel.All_Scans_1_Year.value)}",
-        }
+        """``{model name: price}`` as shown to users: the owner's live planconfig prices."""
+        prices = self.livePrices()
+        return {m.name: self.formatPrice(prices[m]) for m in PKSubscriptionModel}
 
     @property
     def subscriptionValueKeyPairs(self):

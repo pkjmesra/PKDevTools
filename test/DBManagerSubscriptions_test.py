@@ -14,6 +14,7 @@ SCHEMA = """
 CREATE TABLE alertsubscriptions(userId INTEGER PRIMARY KEY, balance REAL DEFAULT 0, scannerJobs TEXT DEFAULT '');
 CREATE TABLE scannerjobs(scannerId TEXT PRIMARY KEY, users TEXT DEFAULT '');
 CREATE TABLE alertssummary(userId INTEGER, scannerId TEXT, timestamp TEXT);
+CREATE TABLE users(userid INTEGER PRIMARY KEY, otpvaliduntil TEXT, subscriptionmodel TEXT);
 """
 
 
@@ -30,10 +31,12 @@ class SqliteDBManager(DBManager):
 @pytest.fixture
 def conn():
     DBManager._schemaReadyFor.clear()
+    DBManager._planConfigSchemaReadyFor.clear()
     c = sqlite3.connect(":memory:")
     c.executescript(SCHEMA)
     yield c
     DBManager._schemaReadyFor.clear()
+    DBManager._planConfigSchemaReadyFor.clear()
 
 
 @pytest.fixture
@@ -120,13 +123,15 @@ def test_second_subscription_to_same_scan_is_not_charged_again(db):
     assert db.standingSubscriptions(1)[0]["plan"] == "DAILY"
 
 
-def test_all_scans_plan_is_not_bought_twice_and_blocks_single_scan_charges(db):
+def test_all_scans_plan_is_not_bought_twice_and_single_scans_are_free(db):
     fund(db, 1, 5000)
     assert db.subscribeToScan(1, "ignored", 600, "ALL_1W") == ("SUBSCRIBED", 4400)
     assert db.subscribeToScan(1, "ignored", 2000, "ALL_1M") == ("ALREADY_SUBSCRIBED", 4400)
-    # a single scan is already covered: no second charge
-    assert db.subscribeToScan(1, "X_12_23", 31, "DAILY") == ("ALREADY_SUBSCRIBED", 4400)
+    # a single scan is covered by the plan at no extra charge, but is still registered so the
+    # user receives alerts only for the scans they explicitly subscribed to
+    assert db.subscribeToScan(1, "X_12_23", 31, "DAILY") == ("SUBSCRIBED", 4400)
     assert balance(db, 1) == 4400
+    assert db.subscribeToScan(1, "X_12_23", 31, "DAILY") == ("ALREADY_SUBSCRIBED", 4400)
 
 
 def test_expired_all_scans_plan_does_not_block_a_single_scan(db):
@@ -489,3 +494,11 @@ def test_auto_renewed_package_charge_is_reversed_if_the_renewed_day_had_no_alert
     assert db.restoreStandingSubscriptions(today=ymd())["renewed"] == [(1, "ALL", 130)]
     assert balance(db, 1) == 740
     assert len(db.refundUnalertedCharges()) == 1 and balance(db, 1) == 870
+
+
+def test_owner_validity_override_applies_to_new_purchases(db):
+    fund(db, 1, 5000)
+    assert db.setPlanConfig("ALL_1W", price=500, validityDays=10)
+    start = ymd()
+    assert db.subscribeToScan(1, "x", 500, "ALL_1W", today=start) == ("SUBSCRIBED", 4500)
+    assert db.standingSubscriptions(1)[0]["validUntil"] == ymd(9)   # 10 days inclusive, not the default 7

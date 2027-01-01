@@ -633,6 +633,9 @@ class DBManager:
         """CREATE TABLE IF NOT EXISTS alertssummary(userId INTEGER, scannerId TEXT, timestamp TEXT)""",
         """CREATE TABLE IF NOT EXISTS datakeys(
                keyDate TEXT PRIMARY KEY, baseKey TEXT NOT NULL, paidKey TEXT NOT NULL, createdAt TEXT DEFAULT '')""",
+        """CREATE TABLE IF NOT EXISTS alertlog(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, runDate TEXT, category TEXT, title TEXT,
+               generatedAt TEXT, sentAt TEXT, recipient TEXT, symbolCount INTEGER, symbols TEXT)""",
         """CREATE TABLE IF NOT EXISTS planconfig(
                plan TEXT PRIMARY KEY, price REAL, validityDays INTEGER, updatedAt TEXT DEFAULT '')""",
     )
@@ -1380,6 +1383,47 @@ class DBManager:
             default_logger().debug(e, exc_info=True)
         return success
 
+    def _validUntilFor(self, plan, today):
+        """Last valid day of ``plan`` bought on ``today``, honouring the owner's planconfig validityDays."""
+        days = None
+        try:
+            days = (self.getPlanConfig().get(str(plan).upper()) or {}).get("validityDays")
+        except Exception:  # pragma: no cover
+            pass
+        if days and SubscriptionPlan.VALIDITY_DAYS.get(str(plan).upper()) is not None:
+            return PKDateUtilities.YmdStringFromDate(PKDateUtilities.dateFromYmdString(today), n=int(days) - 1)
+        return SubscriptionPlan.validUntil(plan, today)
+
+    ALERTLOG_RETENTION_MONTHS = 3
+
+    @staticmethod
+    def _monthsBefore(ymd, months):
+        """'YYYY-MM-DD' that is ``months`` calendar months before ``ymd`` (day clamped to month end)."""
+        import calendar
+        y, m, d = (int(x) for x in str(ymd)[:10].split("-"))
+        m0 = (y * 12 + (m - 1)) - months
+        y, m = divmod(m0, 12)
+        m += 1
+        return f"{y:04d}-{m:02d}-{min(d, calendar.monthrange(y, m)[1]):02d}"
+
+    def purgeOldAlertLog(self, today=None, months=None):
+        """Delete ``alertlog`` rows older than ``months`` (default 3) calendar months.
+
+        Runs from the daily reset. Returns the number of rows deleted (0 if the table does not
+        exist yet or on any error - the reset must never fail because of housekeeping).
+        """
+        months = self.ALERTLOG_RETENTION_MONTHS if months is None else months
+        cutoff = self._monthsBefore(today or PKDateUtilities.YmdStringFromDate(), months)
+        try:
+            result = self.execute_query("DELETE FROM alertlog WHERE runDate < ?", (cutoff,), commit=True)
+            deleted = result.rowcount if result is not None and result.rowcount and result.rowcount > 0 else 0
+            if deleted:
+                print(f"{deleted} rows older than {cutoff} deleted from alertlog")
+            return deleted
+        except Exception as e:  # table not created yet, or transient error
+            default_logger().debug(e, exc_info=True)
+            return 0
+
     def resetScannerJobs(self):
         """Clear all scanner jobs and user subscriptions.
 
@@ -1411,6 +1455,8 @@ class DBManager:
         except Exception as e:  # pragma: no cover
             print(f"Could not deleteScannerJobs \n{e}")
             default_logger().debug(e, exc_info=True)
+
+        self.purgeOldAlertLog()
 
         if success1 and success2:
             # Subscriptions that run beyond one day (weekly, monthly, credits) survive the reset:
@@ -1608,6 +1654,7 @@ class DBManager:
         if plan not in SubscriptionPlan.ALL or not scanId:
             return "ERROR", 0
         today = today or PKDateUtilities.YmdStringFromDate()
+        validUntil = self._validUntilFor(plan, today)  # read before the transaction starts
         conn = None
         try:
             if not self.ensureSubscriptionSchema():
@@ -1654,7 +1701,7 @@ class DBManager:
                  chargedAt, refunded)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
-                (userID, scanId, plan, SubscriptionPlan.validUntil(plan, today),
+                (userID, scanId, plan, validUntil,
                  (chargedFor or today) if plan == SubscriptionPlan.CREDITS else today,
                  charge, today, 1 if (autoRenew or plan == SubscriptionPlan.CREDITS) else 0,
                  self._chargeStamp(today)))
@@ -2137,6 +2184,20 @@ class DBManager:
         except Exception as e:  # pragma: no cover
             default_logger().debug(f"Could not getDataKeys: {e}", exc_info=True)
         return None
+
+    def getRecentPaidKeys(self, days: int = 30):
+        """Return ``{keyDate: paidKey}`` for the most recent ``days`` rows (newest first) - the
+        keyring embedded in a paid user's plan PDF so historical intraday files can be opened."""
+        try:
+            if not self.ensureDataKeysSchema():
+                return {}
+            result = self.execute_query(
+                "SELECT keyDate, paidKey FROM datakeys ORDER BY keyDate DESC LIMIT ?", (int(days),))
+            rows = result.fetchall() if result else []
+            return {str(r[0]): r[1] for r in rows if r and r[1]}
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(f"Could not getRecentPaidKeys: {e}", exc_info=True)
+            return {}
 
     @contextlib.contextmanager
     def transaction(self):

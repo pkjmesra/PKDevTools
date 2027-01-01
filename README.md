@@ -867,3 +867,14 @@ applies it locally and uploads it as an encrypted `queue/<time>-<uuid>.enc` file
 transaction (idempotent through the `_applied_queue` table), publishes a new generation, then deletes the
 applied files; if the publish fails the files are kept. Statements are replayed (not row images), so relative
 updates such as `balance = balance - 5` compose correctly across jobs.
+
+
+## Plan prices, alert log retention and the paid key ring
+
+* `planconfig` (owner overrides of price / validity) is applied everywhere: `PKUserSusbscriptions.livePrices()`,
+  `liveValidityDays()` and `subscriptionModelFromValue()` (payment amount -> plan) use it, and
+  `DBManager.subscribeToScan` gives a new purchase the overridden validity. A model's enum value remains its stable id.
+* `alertlog` (category, generatedAt, sentAt, recipient, symbols) is pruned to the last 3 calendar months by
+  `DBManager.purgeOldAlertLog`, called from `resetScannerJobs` (the daily reset). The pruning never fails the reset.
+* `DBManager.getRecentPaidKeys(days=30)` returns `{keyDate: paidKey}`; `Pikey.createFile(..., paidKeyring=...)` stores it in the
+  OTP PDF and `Pikey.readPaidKeyring` reads it back, so a console can decrypt recent days' intraday files.

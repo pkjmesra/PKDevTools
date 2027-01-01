@@ -136,7 +136,7 @@ def test_send_document_retry():
             ) as mock_send_document:
                 send_document("test.pdf", retryCount=0)
                 mock_send_document.assert_called_with(
-                    "test.pdf", "", None, retryCount=1, timeout=4
+                    "test.pdf", "", None, retryCount=1
                 )
 
 
@@ -234,7 +234,6 @@ def test_send_message_exception_negative():
                 parse_type=ANY,
                 list_png=ANY,
                 retrial=True,
-                timeout=4,
             )
 
 
@@ -264,7 +263,7 @@ def test_send_document_exception_negative():
             mock_post.side_effect = Exception("Error with Telegram API")
             send_document(documentFilePath, message)
             mock_send_document.assert_called_once_with(
-                documentFilePath, message, None, retryCount=1, timeout=4
+                documentFilePath, message, None, retryCount=1
             )
 
 
@@ -281,7 +280,6 @@ def test_send_photo_exception_negative():
                 message_id=None,
                 userID=None,
                 retrial=True,
-                timeout=4,
             )
 
 

@@ -23,10 +23,16 @@ SOFTWARE.
 
 """
 
+import os
+
 from dotenv import dotenv_values, find_dotenv
 
 from PKDevTools.classes.Singleton import SingletonType
 from PKDevTools.classes.log import default_logger
+
+# Secrets that may arrive only as process environment variables (no .env.dev next to the cwd).
+_ENV_FALLBACK_KEYS = ("TDU", "TAT", "PK_BACKUP_KEY", "PK_PLAN_SIGNING_KEY", "PK_PLAN_PUBLIC_KEY", "CI_PAT", "GITHUB_TOKEN")
+
 
 class PKEnvironment(metaclass=SingletonType):
     def __init__(self):
@@ -44,6 +50,12 @@ class PKEnvironment(metaclass=SingletonType):
             if file_path:
                 # default_logger().info(f".env.dev file found at {file_path}.")
                 self._load_secrets(env_file_path=file_path, retry=True)
+        # CI steps often change directory after .env.dev was written at the workspace root, so the
+        # file is not found.  The same secrets are passed as process environment variables; use
+        # those for any key the file does not provide (the file still wins when it has a value).
+        for key in list(self._allSecrets.keys()) + list(_ENV_FALLBACK_KEYS):
+            if not self._allSecrets.get(key) and os.environ.get(key):
+                self._allSecrets[key] = os.environ[key]
         # Ensure required keys exist with empty defaults
         required_keys = ["GITHUB_TOKEN", "CHAT_ID", "TOKEN", "chat_idADMIN"]
         for key in required_keys:

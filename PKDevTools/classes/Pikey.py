@@ -40,6 +40,7 @@ class PKPikey:
     CLAIM_KEY = "/PKClaim"
     BASE_DATA_KEY = "/PKBaseDataKey"
     PAID_DATA_KEY = "/PKPaidDataKey"
+    PAID_KEYRING = "/PKPaidKeyring"  # JSON {"YYYY-MM-DD": paidKey} for recent days (historical intraday)
 
     def createFile(
             fileName: str,
@@ -48,6 +49,7 @@ class PKPikey:
             claim: str = None,
             baseDataKey: str = None,
             paidDataKey: str = None,
+            paidKeyring: dict = None,
         ):
         """Create the AES-256 OTP-protected PDF carrying optional PlanClaim and data keys."""
         try:
@@ -58,6 +60,9 @@ class PKPikey:
                 file.docinfo[PKPikey.BASE_DATA_KEY] = baseDataKey
             if paidDataKey:
                 file.docinfo[PKPikey.PAID_DATA_KEY] = paidDataKey
+            if paidKeyring:
+                import json
+                file.docinfo[PKPikey.PAID_KEYRING] = json.dumps(paidKeyring, sort_keys=True)
             PKPikey.saveFile(
                     file,
                     PKPikey.savedFilePath(fileName),
@@ -80,6 +85,17 @@ class PKPikey:
                 )
         except BaseException:
             return None, None
+
+    def readPaidKeyring(fileName: str, fileKey: str):
+        """Return ``{"YYYY-MM-DD": paidKey}`` stored in the PDF (empty dict if none/any error)."""
+        try:
+            import json
+            with pikepdf.Pdf.open(PKPikey.savedFilePath(fileName), password=fileKey) as pdf:
+                value = pdf.docinfo.get(PKPikey.PAID_KEYRING)
+                parsed = json.loads(str(value)) if value is not None else {}
+                return parsed if isinstance(parsed, dict) else {}
+        except BaseException:
+            return {}
 
     def openFile(fileName: str, fileKey: str):
         try:
