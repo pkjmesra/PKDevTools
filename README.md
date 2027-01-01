@@ -841,3 +841,29 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - Keys: `python -m PKDevTools.classes.PlanClaim keygen`. Private key -> `PK_PLAN_SIGNING_KEY` (CI secret, only where PDFs are built). Public key -> `PK_PLAN_PUBLIC_KEY` or `PlanClaim.PUBLIC_KEY_B64` (ships with clients).
 - No signing key: PDFs are created without a claim. No public key: clients skip verification.
 - `PKUserSusbscriptions.grantFromAlertPlans` gives users who paid via the alerts balance (31 / 40 one-scan day passes, `ALL` packages) the matching `subscriptionmodel` and `otpvaliduntil` (never a balance top-up, never a downgrade), so they get a PDF and console access. Expired plans fall into the existing removal path.
+
+## Database provider, encrypted SQLite backup and failover
+
+`DBManager` picks its database from `PK_DB_PROVIDER`:
+
+* `turso` (default) - remote libsql.
+* `sqlite` - our own SQLite file (`PK_SQLITE_PATH`), restored from / synced to the `actions-data-download` branch.
+* `auto` - Turso while it answers a `SELECT 1`; otherwise an explicit, logged failover to the SQLite file
+  restored from the encrypted backup. It never fails over to an empty database (no backup => stays on Turso).
+
+`SqliteGitHubSync` stores the database **only encrypted** when `PK_BACKUP_KEY` is set
+(`pkscreener_data.db.enc` + `pkscreener_data.manifest.json`, AES-256-GCM over zlib; same format as
+PKBrokers' `pkbrokers.scripts.db_backup`). Single-writer policy: only the process with
+`PK_SQLITE_WRITER=1` publishes; every publish bumps a generation counter (`seq`) and a writer whose
+base generation is stale is refused (`sync.conflict`), so newer data is never clobbered. Without
+`PK_BACKUP_KEY` nothing is pushed unless `PK_SQLITE_ALLOW_PLAINTEXT=1` (never use that for user data).
+While failed over, data keys may only be created by the designated writer.
+
+### Write queue (single writer)
+
+Non-writer processes never lose writes: `SqliteWriteQueue` captures every committed INSERT/UPDATE/DELETE,
+applies it locally and uploads it as an encrypted `queue/<time>-<uuid>.enc` file. The designated writer
+(`PK_SQLITE_WRITER=1`, see PKBrokers `db_writer.py`) applies queued files in timestamp order inside one
+transaction (idempotent through the `_applied_queue` table), publishes a new generation, then deletes the
+applied files; if the publish fails the files are kept. Statements are replayed (not row images), so relative
+updates such as `balance = balance - 5` compose correctly across jobs.

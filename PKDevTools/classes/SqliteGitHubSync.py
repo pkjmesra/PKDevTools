@@ -32,6 +32,7 @@ import sqlite3
 import tempfile
 import threading
 import zipfile
+import zlib
 
 from PKDevTools.classes.log import default_logger
 
@@ -44,6 +45,14 @@ DEFAULT_REMOTE_PATH = "actions-data-download/pkscreener_data.db.zip"
 # one is cut into parts of at most this size.
 DEFAULT_MAX_PART_BYTES = 50 * 1024 * 1024
 MANIFEST_SUFFIX = ".parts.json"
+# Encrypted layout (same files/format as PKBrokers' pkbrokers.scripts.db_backup):
+#   pkscreener_data.db.enc  = AES-256-GCM(zlib(sqlite file)), key PK_BACKUP_KEY, AAD below
+#   pkscreener_data.manifest.json = {"seq": N, "enc_sha256": ..., ...}
+# ``seq`` is a generation counter used for optimistic concurrency: a writer only overwrites the
+# generation it started from, so a stale writer can never silently clobber newer data.
+BACKUP_AAD = b"pkscreener-db-backup:v1"
+ENC_REMOTE_NAME = "pkscreener_data.db.enc"
+ENC_MANIFEST_NAME = "pkscreener_data.manifest.json"
 
 
 class SqliteGitHubSync:
@@ -70,8 +79,10 @@ class SqliteGitHubSync:
     """
 
     def __init__(self, localPath, repo=None, branch=None, remotePath=None, token=None,
-                 debounceSeconds=15, session=None, maxPartBytes=None):
+                 debounceSeconds=15, session=None, maxPartBytes=None, backupKey=None):
         self.localPath = localPath
+        self._backupKey = backupKey
+        self.conflict = False
         self.repo = repo or os.environ.get("PK_SQLITE_REPO", DEFAULT_REPO)
         self.branch = branch or os.environ.get("PK_SQLITE_BRANCH", DEFAULT_BRANCH)
         self.remotePath = remotePath or os.environ.get("PK_SQLITE_REMOTE_PATH", DEFAULT_REMOTE_PATH)
@@ -130,6 +141,148 @@ class SqliteGitHubSync:
 
     def _headers(self):
         return {"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json"}
+
+    # -- encrypted mode --------------------------------------------------------------------
+    @property
+    def backupKey(self):
+        key = self._backupKey or os.environ.get("PK_BACKUP_KEY")
+        return key.strip().strip("'\"") if key else None
+
+    @property
+    def encrypted(self):
+        """True when PK_BACKUP_KEY is available: the database is then only ever stored encrypted."""
+        return bool(self.backupKey)
+
+    @staticmethod
+    def isWriter():
+        """Single-writer policy: only the process with PK_SQLITE_WRITER=1 may publish a new generation."""
+        return str(os.environ.get("PK_SQLITE_WRITER", "0")).strip().lower() in ("1", "true", "yes")
+
+    @staticmethod
+    def plaintextAllowed():
+        return str(os.environ.get("PK_SQLITE_ALLOW_PLAINTEXT", "0")).strip().lower() in ("1", "true", "yes")
+
+    @property
+    def _encDir(self):
+        return self.remotePath.rpartition("/")[0]
+
+    @property
+    def encPath(self):
+        return f"{self._encDir}/{ENC_REMOTE_NAME}" if self._encDir else ENC_REMOTE_NAME
+
+    @property
+    def encManifestPath(self):
+        return f"{self._encDir}/{ENC_MANIFEST_NAME}" if self._encDir else ENC_MANIFEST_NAME
+
+    @property
+    def _seqFile(self):
+        return f"{self.localPath}.seq"
+
+    def _readLocalSeq(self):
+        try:
+            with open(self._seqFile, encoding="utf-8") as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _writeLocalSeq(self, seq):
+        try:
+            with open(self._seqFile, "w", encoding="utf-8") as f:
+                f.write(str(int(seq)))
+        except OSError as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+
+    def _encryptSqlite(self, sqlitePath):
+        from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+        with open(sqlitePath, "rb") as f:
+            raw = f.read()
+        return PKDataCrypto.encryptBytes(zlib.compress(raw, 9), self.backupKey, aad=BACKUP_AAD)
+
+    def _decryptToSqlite(self, blob, targetPath):
+        from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+        raw = zlib.decompress(PKDataCrypto.decryptBytes(blob, self.backupKey, aad=BACKUP_AAD))
+        if not raw.startswith(SQLITE_MAGIC):
+            raise ValueError("decrypted payload is not a SQLite database")
+        tmp = f"{targetPath}.extract"
+        with open(tmp, "wb") as out:
+            out.write(raw)
+        os.replace(tmp, targetPath)
+
+    def _remoteManifest(self):
+        """Current remote manifest straight from the contents API (raw.githubusercontent is CDN-cached)."""
+        headers = dict(self._headers())
+        headers["Accept"] = "application/vnd.github.raw+json"
+        r = self.session.get(self._apiUrl(self.encManifestPath), headers=headers,
+                             params={"ref": self.branch}, timeout=60)
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            raise RuntimeError(f"cannot read manifest: {r.status_code}")
+        return json.loads(r.content)
+
+    def _fetchFresh(self, remotePath):
+        """Read a file at the branch head. raw.githubusercontent.com is CDN-cached for minutes, which
+        could hand a starting job an OLD generation (stale users/subscriptions); the contents API is
+        not. With no token (public read-only replica) fall back to the CDN."""
+        if self.token:
+            headers = dict(self._headers())
+            headers["Accept"] = "application/vnd.github.raw+json"
+            r = self.session.get(self._apiUrl(remotePath), headers=headers,
+                                 params={"ref": self.branch}, timeout=120)
+            if r.status_code == 200:
+                return r.content
+            if r.status_code == 404:
+                return None
+        return self._fetch(remotePath)
+
+    def _downloadEncrypted(self):
+        """Fetch + decrypt the encrypted database over localPath. True if written."""
+        raw = self._fetchFresh(self.encManifestPath)
+        if raw is None:
+            return False
+        manifest = json.loads(raw)
+        blob = self._fetchFresh(self.encPath)
+        if blob is None or hashlib.sha256(blob).hexdigest() != manifest.get("enc_sha256"):
+            default_logger().debug("Encrypted SQLite backup missing or failed its checksum")
+            return False
+        self._decryptToSqlite(blob, self.localPath)
+        self._writeLocalSeq(int(manifest.get("seq", 0)))
+        return True
+
+    def _pushEncrypted(self, message):
+        """Publish a new generation iff the remote is still at the generation we started from."""
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(self.localPath) or None) as work:
+            snap = os.path.join(work, "snapshot.db")
+            src = sqlite3.connect(self.localPath)
+            dst = sqlite3.connect(snap)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            digest = self._sha256(snap)
+            if digest == self._lastDigest:
+                return False
+            remote = self._remoteManifest()
+            remoteSeq = int(remote.get("seq", 0)) if remote else 0
+            base = self._readLocalSeq()
+            if base is None:
+                base = 0 if remote is None else None
+            if base is None or base != remoteSeq:
+                self.conflict = True
+                default_logger().warning(
+                    f"SQLite push refused: remote generation {remoteSeq} != local base {base}. "
+                    "Another writer published newer data; restore/merge before writing.")
+                return False
+            blob = self._encryptSqlite(snap)
+            manifest = {"version": 1, "seq": remoteSeq + 1, "digest": digest,
+                        "enc_file": ENC_REMOTE_NAME, "enc_sha256": hashlib.sha256(blob).hexdigest(),
+                        "enc_bytes": len(blob)}
+            self._putFile(self.encPath, blob, message)
+            self._putFile(self.encManifestPath, json.dumps(manifest, indent=2, sort_keys=True).encode(), message)
+            self._writeLocalSeq(remoteSeq + 1)
+            self._lastDigest = digest
+            return True
 
     @staticmethod
     def _sha256(path):
@@ -220,6 +373,12 @@ class SqliteGitHubSync:
             if os.path.exists(self.localPath) and not force:
                 return False
             os.makedirs(os.path.dirname(self.localPath) or ".", exist_ok=True)
+            if self.encrypted:
+                if not self._downloadEncrypted():
+                    default_logger().debug(f"No usable encrypted SQLite backup at {self.encPath}")
+                    return False
+                self._lastDigest = self._sha256(self.localPath)
+                return True
             with tempfile.TemporaryDirectory(dir=os.path.dirname(self.localPath) or None) as work:
                 zipPath = os.path.join(work, "remote.zip")
                 if not self._downloadZip(zipPath):
@@ -279,6 +438,15 @@ class SqliteGitHubSync:
             try:
                 if not self.token or not os.path.exists(self.localPath):
                     return False
+                if self.encrypted:
+                    if not self.isWriter():
+                        return False  # read-only replica: only the designated writer publishes
+                    return self._pushEncrypted(message)
+                if not self.plaintextAllowed():
+                    default_logger().warning(
+                        "Not pushing the SQLite database: PK_BACKUP_KEY is unset and the branch is public. "
+                        "Set PK_BACKUP_KEY (encrypted) or PK_SQLITE_ALLOW_PLAINTEXT=1 (not for user data).")
+                    return False
                 with tempfile.TemporaryDirectory(dir=os.path.dirname(self.localPath) or None) as work:
                     zipPath, digest = self._snapshotZip(work)
                     if digest == self._lastDigest:
@@ -309,6 +477,8 @@ class SqliteGitHubSync:
         with self._lock:
             self._dirty = True
             if not self.token:
+                return
+            if self.encrypted and not self.isWriter():
                 return
             if self._timer is not None and self._timer.is_alive():
                 return

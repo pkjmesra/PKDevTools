@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import zipfile
@@ -65,6 +66,14 @@ def resp(status, content=b"", js=None):
     r.content = content
     r.json.return_value = js if js is not None else {}
     return r
+
+
+@pytest.fixture(autouse=True)
+def _legacy_plaintext_env(monkeypatch):
+    # Legacy plaintext-zip tests: opt in explicitly; encrypted-mode tests set their own env.
+    monkeypatch.delenv("PK_BACKUP_KEY", raising=False)
+    monkeypatch.delenv("PK_SQLITE_WRITER", raising=False)
+    monkeypatch.setenv("PK_SQLITE_ALLOW_PLAINTEXT", "1")
 
 
 @pytest.fixture
@@ -259,3 +268,110 @@ def test_own_sqlite_full_subscription_flow_and_restart(own_db, path, monkeypatch
         assert "ALL" in again.alertsForUser(5).scannerJobs  # monthly package survived reset + restart
     finally:
         again.close()
+
+
+# --------------------------- encrypted, single-writer, generation-checked mode ---------------------------
+ENC = "actions-data-download/pkscreener_data.db.enc"
+MAN = "actions-data-download/pkscreener_data.manifest.json"
+
+
+class FakeGitHubRaw(FakeGitHub):
+    """Adds the 'raw' Accept behaviour of the contents API used to read the manifest."""
+
+    def get(self, url, headers=None, params=None, timeout=None):
+        if "api.github.com" in url and headers and "raw" in headers.get("Accept", ""):
+            path = url.split("/contents/", 1)[1]
+            return resp(200, self.files[path]) if path in self.files else resp(404)
+        return super().get(url, headers=headers, params=params, timeout=timeout)
+
+
+@pytest.fixture
+def enc_env(monkeypatch):
+    from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+    key = PKDataCrypto.generateDEK()
+    monkeypatch.setenv("PK_BACKUP_KEY", key)
+    monkeypatch.setenv("PK_SQLITE_WRITER", "1")
+    monkeypatch.delenv("PK_SQLITE_ALLOW_PLAINTEXT", raising=False)
+    return key
+
+
+def test_encrypted_push_has_no_plaintext_and_bumps_generation(path, enc_env):
+    make_db(path, rows=20)
+    gh = FakeGitHubRaw()
+    sync = SqliteGitHubSync(path, token="t", session=gh)
+    assert sync.push() is True
+    assert ENC in gh.files and MAN in gh.files
+    assert not gh.files[ENC].startswith(SQLITE_MAGIC) and not any(k.endswith(".zip") for k in gh.files)
+    assert json.loads(gh.files[MAN])["seq"] == 1
+    # second change => generation 2
+    c = sqlite3.connect(path); c.execute("INSERT INTO t VALUES (999)"); c.commit(); c.close()
+    assert sync.push() is True
+    assert json.loads(gh.files[MAN])["seq"] == 2
+
+
+def test_encrypted_download_restores_exact_database(path, tmp_path, enc_env):
+    make_db(path, rows=7)
+    gh = FakeGitHubRaw()
+    SqliteGitHubSync(path, token="t", session=gh).push()
+    other = str(tmp_path / "replica.db")
+    assert SqliteGitHubSync(other, session=gh).download() is True
+    assert count_rows(other) == 7
+
+
+def test_stale_writer_is_refused_and_remote_not_overwritten(path, tmp_path, enc_env):
+    make_db(path, rows=3)
+    gh = FakeGitHubRaw()
+    SqliteGitHubSync(path, token="t", session=gh).push()  # gen 1 by writer A
+    other = str(tmp_path / "b.db")
+    b = SqliteGitHubSync(other, token="t", session=gh)
+    b.download()                                           # writer B based on gen 1
+    # A publishes gen 2
+    c = sqlite3.connect(path); c.execute("INSERT INTO t VALUES (1)"); c.commit(); c.close()
+    SqliteGitHubSync(path, token="t", session=gh).push()
+    before = gh.files[ENC]
+    # B (stale) changes locally and tries to push
+    c = sqlite3.connect(other); c.execute("INSERT INTO t VALUES (2)"); c.commit(); c.close()
+    assert b.push() is False and b.conflict is True
+    assert gh.files[ENC] == before and json.loads(gh.files[MAN])["seq"] == 2
+
+
+def test_non_writer_never_pushes_and_wrong_key_does_not_restore(path, tmp_path, enc_env, monkeypatch):
+    make_db(path, rows=2)
+    gh = FakeGitHubRaw()
+    SqliteGitHubSync(path, token="t", session=gh).push()
+    monkeypatch.setenv("PK_SQLITE_WRITER", "0")
+    c = sqlite3.connect(path); c.execute("INSERT INTO t VALUES (5)"); c.commit(); c.close()
+    s = SqliteGitHubSync(path, token="t", session=gh)
+    s.schedulePush()
+    assert s._timer is None and s.push() is False
+    from PKDevTools.classes.PKDataCrypto import PKDataCrypto
+    monkeypatch.setenv("PK_BACKUP_KEY", PKDataCrypto.generateDEK())
+    assert SqliteGitHubSync(str(tmp_path / "x.db"), session=gh).download() is False
+    assert not os.path.exists(str(tmp_path / "x.db"))
+
+
+def test_plaintext_push_refused_without_explicit_opt_in(path, monkeypatch):
+    monkeypatch.delenv("PK_BACKUP_KEY", raising=False)
+    monkeypatch.delenv("PK_SQLITE_ALLOW_PLAINTEXT", raising=False)
+    make_db(path, rows=2)
+    gh = FakeGitHubRaw()
+    assert SqliteGitHubSync(path, token="t", session=gh).push() is False
+    assert gh.files == {}
+
+
+def test_encrypted_download_with_token_reads_branch_head_not_the_cdn(path, tmp_path, enc_env):
+    make_db(path, rows=4)
+    gh = FakeGitHubRaw()
+    SqliteGitHubSync(path, token="t", session=gh).push()
+    urls = []
+    orig = gh.get
+
+    def spy(url, **kw):
+        urls.append(url)
+        return orig(url, **kw)
+
+    gh.get = spy
+    other = str(tmp_path / "r.db")
+    assert SqliteGitHubSync(other, token="t", session=gh).download() is True
+    assert urls and all("api.github.com" in u for u in urls)
+    assert count_rows(other) == 4

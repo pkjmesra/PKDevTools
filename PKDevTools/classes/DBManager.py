@@ -544,9 +544,14 @@ class DBManager:
             self.libsql_available = False
 
     sqliteSync = None  # class-level defaults: subclasses/tests may skip __init__
+    writeQueue = None
     sqlitePath = None
     PROVIDER_TURSO = "turso"
     PROVIDER_SQLITE = "sqlite"
+
+    PROVIDER_AUTO = "auto"
+    _autoProvider = None  # cached result of the one-time Turso probe: "turso" or "sqlite"
+    failoverActive = False  # True when Turso was unreachable and the restored SQLite file is serving
 
     @staticmethod
     def provider():
@@ -555,9 +560,68 @@ class DBManager:
         ``sqlite`` (our own SQLite file, synced with the actions-data-download branch).
         Chosen with the PK_DB_PROVIDER environment variable (PKScreener sets it from the
         ``dbProvider`` ini setting unless the variable is already set).
+
+        ``auto`` = Turso while it answers; otherwise an *explicit, logged* failover to the
+        SQLite file restored from the encrypted GitHub backup (needs PK_BACKUP_KEY). It never
+        fails over to an empty database: without a usable backup it stays on Turso.
         """
         value = str(os.environ.get("PK_DB_PROVIDER", "turso")).strip().lower()
+        if value == DBManager.PROVIDER_AUTO:
+            value = DBManager._resolveAutoProvider()
         return DBManager.PROVIDER_SQLITE if value == DBManager.PROVIDER_SQLITE else DBManager.PROVIDER_TURSO
+
+    @staticmethod
+    def _sqliteFilePath():
+        return os.environ.get("PK_SQLITE_PATH") or os.path.join(
+            Archiver.get_user_data_dir(), "pkscreener_data.db")
+
+    @staticmethod
+    def _tursoReachable(timeout=8):
+        """True if Turso answers ``SELECT 1`` over HTTPS (needs no libsql, bounded by ``timeout``)."""
+        try:
+            import requests
+            secrets = PKEnvironment().allSecrets or {}
+            url = str(os.environ.get("TDU") or secrets.get("TDU") or "").strip().strip("'\"")
+            token = str(os.environ.get("TAT") or secrets.get("TAT") or "").strip().strip("'\"")
+            if not url or not token:
+                return False
+            endpoint = url.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
+            r = requests.post(
+                endpoint,
+                json={"requests": [{"type": "execute", "stmt": {"sql": "SELECT 1"}}, {"type": "close"}]},
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                timeout=timeout,
+            )
+            return r.status_code == 200 and r.json()["results"][0].get("type") == "ok"
+        except Exception as e:
+            default_logger().debug(f"Turso probe failed: {e}", exc_info=True)
+            return False
+
+    @staticmethod
+    def _resolveAutoProvider():
+        """One probe per process; a usable restored SQLite is required before failing over."""
+        if DBManager._autoProvider is not None:
+            return DBManager._autoProvider
+        if DBManager._tursoReachable():
+            DBManager._autoProvider = DBManager.PROVIDER_TURSO
+            return DBManager._autoProvider
+        try:
+            from PKDevTools.classes.SqliteGitHubSync import SqliteGitHubSync
+            path = DBManager._sqliteFilePath()
+            usable = os.path.exists(path) or SqliteGitHubSync(path).download()
+        except Exception as e:  # pragma: no cover
+            default_logger().debug(e, exc_info=True)
+            usable = False
+        if usable:
+            DBManager._autoProvider = DBManager.PROVIDER_SQLITE
+            DBManager.failoverActive = True
+            print("⚠️ Turso is unreachable: FAILED OVER to the SQLite database restored from the "
+                  "encrypted backup. Writes are published only by the designated writer (PK_SQLITE_WRITER=1).")
+        else:
+            DBManager._autoProvider = DBManager.PROVIDER_TURSO
+            print("⚠️ Turso is unreachable and no usable encrypted SQLite backup is available "
+                  "(PK_BACKUP_KEY missing or backup not found); staying on Turso.")
+        return DBManager._autoProvider
 
     _SQLITE_SCHEMA = (
         """CREATE TABLE IF NOT EXISTS users(
@@ -577,15 +641,24 @@ class DBManager:
         """Use our own SQLite file: download it from GitHub if missing, create the schema, keep it pushed."""
         from PKDevTools.classes.SqliteGitHubSync import SqliteGitHubSync
         self.libsql_available = False
-        self.sqlitePath = os.environ.get("PK_SQLITE_PATH") or os.path.join(
-            Archiver.get_user_data_dir(), "pkscreener_data.db")
+        self.sqlitePath = DBManager._sqliteFilePath()
         self.sqliteSync = SqliteGitHubSync(self.sqlitePath)
         try:
             self.sqliteSync.download()  # only if the local file does not exist
             conn = self.connection()
-            for ddl in DBManager._SQLITE_SCHEMA:
-                conn.execute(ddl)
-            conn.commit()
+            encrypted = self.sqliteSync.encrypted
+            if not encrypted or self.sqliteSync.isWriter():
+                # Schema changes are published only by the writer; non-writers must not create tables.
+                for ddl in DBManager._SQLITE_SCHEMA:
+                    conn.execute(ddl)
+                conn.commit()
+            if encrypted:
+                from PKDevTools.classes.SqliteWriteQueue import SqliteWriteQueue
+                self.writeQueue = SqliteWriteQueue(self.sqliteSync)
+                if self.sqliteSync.isWriter():
+                    self.writeQueue.drain(conn)  # apply what the other jobs queued
+                else:
+                    self.writeQueue.attach(conn)  # capture this job's writes for the writer
             self._afterCommit()
             self.sqliteSync.installShutdownHooks()
         except Exception as e:  # pragma: no cover
@@ -597,9 +670,17 @@ class DBManager:
         if self.sqliteSync is not None:
             self.sqliteSync.schedulePush()
 
+    def drainWriteQueue(self):
+        """Writer only: apply + publish the write queue of the other jobs. Returns statements applied."""
+        if self.writeQueue is None or self.conn is None:
+            return 0
+        return self.writeQueue.drain(self.conn)
+
     def close(self):
         """Flush any pending upload (own SQLite) and close the connection. Safe to call twice."""
         try:
+            if self.writeQueue is not None:
+                self.writeQueue.flush()
             if self.sqliteSync is not None:
                 self.sqliteSync.flush()
             if self.sqlitePath and self.conn is not None:
