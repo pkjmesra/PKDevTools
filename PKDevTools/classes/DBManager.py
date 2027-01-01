@@ -565,7 +565,15 @@ class DBManager:
         SQLite file restored from the encrypted GitHub backup (needs PK_BACKUP_KEY). It never
         fails over to an empty database: without a usable backup it stays on Turso.
         """
-        value = str(os.environ.get("PK_DB_PROVIDER", "turso")).strip().lower()
+        value = os.environ.get("PK_DB_PROVIDER")
+        if not value:
+            # CI hands settings to the frozen bot through a sourced .env.dev (not exported): honour it too.
+            try:
+                from PKDevTools.classes.Environment import PKEnvironment
+                value = (PKEnvironment().allSecrets or {}).get("PK_DB_PROVIDER")
+            except Exception:
+                value = None
+        value = str(value or "turso").strip().lower().strip("'\"")
         if value == DBManager.PROVIDER_AUTO:
             value = DBManager._resolveAutoProvider()
         return DBManager.PROVIDER_SQLITE if value == DBManager.PROVIDER_SQLITE else DBManager.PROVIDER_TURSO
@@ -663,7 +671,7 @@ class DBManager:
                 else:
                     self.writeQueue.attach(conn)  # capture this job's writes for the writer
             self._afterCommit()
-            self.sqliteSync.installShutdownHooks()
+            self.sqliteSync.installShutdownHooks(also=(self.writeQueue.flush,) if self.writeQueue is not None else ())
         except Exception as e:  # pragma: no cover
             print(f"Could not initialise own SQLite database: {e}")
             default_logger().debug(e, exc_info=True)
@@ -678,6 +686,41 @@ class DBManager:
         if self.writeQueue is None or self.conn is None:
             return 0
         return self.writeQueue.drain(self.conn)
+
+    @staticmethod
+    def publishAtExit(retries=3, delay=5.0):
+        """CI hook for a bot's final step: make sure everything written is on the branch.
+
+        With ``PK_DB_PROVIDER=sqlite`` this restores the branch copy, (as the single writer,
+        ``PK_SQLITE_WRITER=1``) applies every queued write of all jobs and publishes, retrying on a
+        lost race.  Returns 0 when nothing is left unpublished (or the provider is not sqlite), else 1
+        so the workflow fails and does not start the next run on top of unpublished data.
+        """
+        import time
+        if DBManager.provider() != DBManager.PROVIDER_SQLITE:
+            return 0
+        for attempt in range(1, int(retries) + 1):
+            db = None
+            try:
+                db = DBManager()
+                if db.sqliteSync is None or db.conn is None:
+                    raise RuntimeError("the SQLite database could not be restored from the branch")
+                if db.writeQueue is not None and db.sqliteSync.isWriter():
+                    db.drainWriteQueue()
+                elif db.writeQueue is not None:
+                    db.writeQueue.flush()
+                db.close()
+                pending = bool(getattr(db.sqliteSync, "_dirty", False)) or bool(
+                    getattr(db.writeQueue, "_pending", None))
+                if not pending:
+                    default_logger().info("SQLite database published")
+                    return 0
+                raise RuntimeError("changes remain unpublished after the push")
+            except Exception as e:
+                print(f"publishAtExit attempt {attempt}/{retries} failed: {e}")
+                default_logger().debug(e, exc_info=True)
+                time.sleep(delay)
+        return 1
 
     def close(self):
         """Flush any pending upload (own SQLite) and close the connection. Safe to call twice."""
@@ -2185,16 +2228,25 @@ class DBManager:
             default_logger().debug(f"Could not getDataKeys: {e}", exc_info=True)
         return None
 
-    def getRecentPaidKeys(self, days: int = 30):
-        """Return ``{keyDate: paidKey}`` for the most recent ``days`` rows (newest first) - the
-        keyring embedded in a paid user's plan PDF so historical intraday files can be opened."""
+    DATA_KEYRING_DAYS = 90  # how far back a paid plan's key ring reaches (historical intraday analysis)
+
+    def getRecentPaidKeys(self, days: int = None):
+        """Return ``{keyDate: paidKey}`` for the last ``days`` CALENDAR days (default 90), counted back
+        from the newest stored key - the keyring embedded in a paid user's plan PDF so historical
+        intraday files can be opened.  Only days that have a ``datakeys`` row can be included."""
+        days = int(days if days is not None else self.DATA_KEYRING_DAYS)
         try:
             if not self.ensureDataKeysSchema():
                 return {}
             result = self.execute_query(
-                "SELECT keyDate, paidKey FROM datakeys ORDER BY keyDate DESC LIMIT ?", (int(days),))
-            rows = result.fetchall() if result else []
-            return {str(r[0]): r[1] for r in rows if r and r[1]}
+                "SELECT keyDate, paidKey FROM datakeys ORDER BY keyDate DESC LIMIT ?", (days + 31,))
+            rows = [r for r in (result.fetchall() if result else []) if r and r[1]]
+            if not rows:
+                return {}
+            import datetime as _dt
+            latest = _dt.datetime.strptime(str(rows[0][0])[:10], "%Y-%m-%d").date()
+            cutoff = (latest - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            return {str(r[0]): r[1] for r in rows if str(r[0])[:10] > cutoff}
         except Exception as e:  # pragma: no cover
             default_logger().debug(f"Could not getRecentPaidKeys: {e}", exc_info=True)
             return {}
@@ -2376,3 +2428,8 @@ class DBManager:
         except Exception as e:  # pragma: no cover
             default_logger().debug(f"Could not grantComplimentaryPlan: {e}", exc_info=True)
             return False, ""
+
+
+if __name__ == "__main__":  # python -m PKDevTools.classes.DBManager  -> final "publish" step of a bot workflow
+    import sys
+    sys.exit(DBManager.publishAtExit())

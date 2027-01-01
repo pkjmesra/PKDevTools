@@ -876,5 +876,17 @@ updates such as `balance = balance - 5` compose correctly across jobs.
   `DBManager.subscribeToScan` gives a new purchase the overridden validity. A model's enum value remains its stable id.
 * `alertlog` (category, generatedAt, sentAt, recipient, symbols) is pruned to the last 3 calendar months by
   `DBManager.purgeOldAlertLog`, called from `resetScannerJobs` (the daily reset). The pruning never fails the reset.
-* `DBManager.getRecentPaidKeys(days=30)` returns `{keyDate: paidKey}`; `Pikey.createFile(..., paidKeyring=...)` stores it in the
+* `DBManager.getRecentPaidKeys(days=90)` returns `{keyDate: paidKey}` for the last 90 calendar days counted back from the newest key (`DATA_KEYRING_DAYS`); `Pikey.createFile(..., paidKeyring=...)` stores it in the
   OTP PDF and `Pikey.readPaidKeyring` reads it back, so a console can decrypt recent days' intraday files.
+
+### Publishing at exit (GitHub SQLite is the primary database)
+* `PK_DB_PROVIDER` is read from the process environment first and then from `.env.dev` (CI hands settings to frozen
+  binaries through a sourced, non-exported `.env.dev`). `sqlite` = the encrypted SQLite file on the
+  `actions-data-download` branch is primary; no Turso connection is made.
+* `SqliteGitHubSync.installShutdownHooks(also=...)` publishes on normal exit **and on SIGTERM and SIGINT** (a workflow
+  cancel sends SIGINT first). The write-queue flush runs first, then the database flush; a failed publish is logged
+  as an error. These hooks are best-effort (a SIGKILL cannot be caught).
+* `DBManager.publishAtExit(retries=3)` is the guarantee a workflow runs as its **last step**
+  (`python -m PKDevTools.classes.DBManager`, with `PK_SQLITE_WRITER=1`): it restores the branch copy, applies every
+  queued write of all jobs, publishes, retries on a lost race, and returns non-zero if anything is left unpublished.
+  Gate the next run's trigger on its success.

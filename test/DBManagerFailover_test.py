@@ -96,3 +96,26 @@ def test_purge_old_alertlog_keeps_only_the_last_three_months():
     assert [r[0] for r in c.execute("SELECT runDate FROM alertlog ORDER BY runDate")] == ["2026-10-01", "2026-12-31"]
     c.execute("DROP TABLE alertlog")
     assert db.purgeOldAlertLog(today="2027-01-01") == 0          # missing table never raises
+
+
+def test_recent_paid_keys_covers_ninety_calendar_days_by_default():
+    """The plan-PDF key ring reaches 90 CALENDAR days back from the newest key, whatever the row count."""
+    import datetime as dt
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE datakeys(keyDate TEXT PRIMARY KEY, baseKey TEXT, paidKey TEXT, createdAt TEXT)")
+    db = DBManager.__new__(DBManager)
+    db.ensureDataKeysSchema = lambda: True
+    db.execute_query = lambda sql, params=(): con.execute(sql, params)
+    latest = dt.date(2027, 1, 1)
+
+    def day(back):
+        return (latest - dt.timedelta(days=back)).strftime("%Y-%m-%d")
+
+    for back in (0, 1, 30, 89, 90, 91, 200):
+        con.execute("INSERT INTO datakeys VALUES (?,?,?,?)", (day(back), "b", f"p{back}", "x"))
+    ring = db.getRecentPaidKeys()
+    assert set(ring) == {day(0), day(1), day(30), day(89)}
+    assert day(90) not in ring and day(91) not in ring and day(200) not in ring
+    assert db.getRecentPaidKeys(2) == {day(0): "p0", day(1): "p1"}

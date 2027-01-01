@@ -496,23 +496,44 @@ class SqliteGitHubSync:
                 return self.push()
             return False
 
-    def installShutdownHooks(self):
-        """Flush on normal interpreter exit and on SIGTERM (bot stop / container shutdown)."""
+    def installShutdownHooks(self, also=()):
+        """Publish on normal interpreter exit and on SIGTERM/SIGINT (bot stop, workflow cancel).
+
+        ``also`` are extra callables (e.g. the write-queue flush) run BEFORE the database flush, so
+        everything this process wrote is on the branch before it exits.  A failed flush is logged loudly:
+        the workflow's final publish step is the guarantee, these hooks only narrow what it has to recover.
+        """
         if self._hooked:
             return
         self._hooked = True
-        atexit.register(self.flush)
+        extras = tuple(also or ())
+
+        def publishEverything():
+            for fn in extras:
+                try:
+                    fn()
+                except Exception as e:  # pragma: no cover
+                    default_logger().error(f"Shutdown publish step failed: {e}", exc_info=True)
+            try:
+                self.flush()
+            except Exception as e:  # pragma: no cover
+                default_logger().error(f"Could not publish the SQLite database at exit: {e}", exc_info=True)
+            if self._dirty:
+                default_logger().error("SQLite database has UNPUBLISHED changes at exit (publish failed)")
+
+        atexit.register(publishEverything)
         try:
             if threading.current_thread() is threading.main_thread():
-                previous = signal.getsignal(signal.SIGTERM)
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    previous = signal.getsignal(sig)
 
-                def onTerm(signum, frame):
-                    self.flush()
-                    if callable(previous):
-                        previous(signum, frame)
-                    else:
-                        raise SystemExit(0)
+                    def handler(signum, frame, previous=previous):
+                        publishEverything()
+                        if callable(previous):
+                            previous(signum, frame)
+                        else:
+                            raise SystemExit(0)
 
-                signal.signal(signal.SIGTERM, onTerm)
+                    signal.signal(sig, handler)
         except Exception as e:  # pragma: no cover
             default_logger().debug(e, exc_info=True)
