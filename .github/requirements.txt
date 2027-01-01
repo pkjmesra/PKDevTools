@@ -1,0 +1,30 @@
+aiosqlite
+alive_progress
+argparse
+blinker
+brotli
+bs4
+cloudscraper
+cryptography
+filelock
+gitpython
+halo
+# libsql # Docker build dependency. Docker builds fail if this is kept. If needed, install separately.
+mistletoe
+pynacl
+numpy
+pandas
+pikepdf
+Pillow #==9.5.0 # Keep at this version because getsize_multiline is deprecated/removed in higher versions
+PyGithub
+pyotp
+python-dotenv
+python-telegram-bot>=13.4,<20.0 # LGPLv3
+pytz
+requests
+requests_cache
+tabulate
+# telegram removed - conflicts with python-telegram-bot which provides the same 'telegram' namespace
+typing_extensions
+urllib3
+yfinance #==0.1.87

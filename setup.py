@@ -32,13 +32,28 @@ This is a temporary script file.
 python setup.py clean build sdist bdist_wheel
 
 """
-from PKDevTools.classes import VERSION
 from distutils.core import setup
+import re
 import sys
 import os
 import shutil
 
 import setuptools  # noqa
+
+
+def _read_version():
+    # Read VERSION from the source text. Importing PKDevTools.classes here runs its __init__, which imports
+    # pandas; pip builds sdists in an isolated env without pandas, so the build failed with
+    # "No module named 'pandas'".
+    init = os.path.join(os.path.dirname(os.path.abspath(__file__)), "PKDevTools", "classes", "__init__.py")
+    with open(init, encoding="utf-8") as f:
+        match = re.search(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", f.read(), re.M)
+    if not match:
+        raise RuntimeError(f"VERSION not found in {init}")
+    return match.group(1)
+
+
+VERSION = _read_version()
 
 
 __USERNAME__ = "pkjmesra"
