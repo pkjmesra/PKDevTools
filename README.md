@@ -874,6 +874,17 @@ transaction (idempotent through the `_applied_queue` table), publishes a new gen
 applied files; if the publish fails the files are kept. Statements are replayed (not row images), so relative
 updates such as `balance = balance - 5` compose correctly across jobs.
 
+Sanity checks on both sides:
+
+- **Before upload**, a job decrypts its own queue blob and requires exactly the statements it queued. If that
+  fails, nothing is uploaded and the statements stay pending in memory.
+- **After upload**, the job reads the file back from GitHub and requires identical bytes. A mismatch deletes the
+  uploaded file and keeps the statements pending.
+- **In the writer**, a file with no `PKENC` header, a truncated payload, or a non-write statement after a
+  successful decrypt is moved to `queue-quarantine/` (not applied, not deleted silently). A file whose
+  authenticated decryption fails (wrong or rotated `PK_BACKUP_KEY`, or altered bytes) is left in `queue/`
+  and logged as an error, because a correct key may still read it. Other files are applied normally.
+
 
 ## Plan prices, alert log retention and the paid key ring
 

@@ -31,8 +31,14 @@ from PKDevTools.classes.log import default_logger
 
 QUEUE_AAD = b"pkscreener-db-queue:v1"
 QUEUE_DIR = "queue"
+QUARANTINE_DIR = "queue-quarantine"
 APPLIED_TABLE = "_applied_queue"
 _WRITE_VERBS = ("INSERT", "UPDATE", "DELETE", "REPLACE")
+
+
+class MalformedQueueFile(Exception):
+    """A queue file that can never be valid under any key (no PKENC header, truncated, or not a
+    list of write statements after a successful authenticated decrypt). Safe to quarantine."""
 
 
 class SqliteWriteQueue:
@@ -57,9 +63,41 @@ class SqliteWriteQueue:
         raw = zlib.compress(json.dumps(ops).encode("utf-8"), 9)
         return PKDataCrypto.encryptBytes(raw, self.sync.backupKey, aad=QUEUE_AAD)
 
-    def _decrypt(self, blob):
-        from PKDevTools.classes.PKDataCrypto import PKDataCrypto
-        return json.loads(zlib.decompress(PKDataCrypto.decryptBytes(blob, self.sync.backupKey, aad=QUEUE_AAD)))
+    @property
+    def quarantineDir(self):
+        base = self.sync._encDir
+        return f"{base}/{QUARANTINE_DIR}" if base else QUARANTINE_DIR
+
+    def _decodeOps(self, blob):
+        """Decrypt and validate one queue file, returning its statements sorted by ``ts``.
+
+        Raises MalformedQueueFile when the bytes can never be a valid queue file, and ValueError when
+        authenticated decryption fails (wrong/rotated key or altered bytes: it is NOT proven malformed,
+        so such a file must never be moved out of the queue).
+        """
+        from PKDevTools.classes.PKDataCrypto import MAGIC, NONCE_LEN, PKDataCrypto
+        if not PKDataCrypto.isEncryptedPayload(blob) or len(blob) <= len(MAGIC) + 1 + NONCE_LEN + 16:
+            raise MalformedQueueFile("missing PKENC header or truncated payload")
+        raw = PKDataCrypto.decryptBytes(blob, self.sync.backupKey, aad=QUEUE_AAD)  # ValueError: key/auth
+        try:
+            ops = json.loads(zlib.decompress(raw))
+        except Exception as e:
+            raise MalformedQueueFile(f"payload is not compressed JSON: {e}") from e
+        if not isinstance(ops, list) or not ops:
+            raise MalformedQueueFile("queue file holds no statements")
+        for op in ops:
+            if not (isinstance(op, dict) and isinstance(op.get("ts"), int) and isinstance(op.get("sql"), str)
+                    and op["sql"].lstrip().upper().startswith(_WRITE_VERBS)):
+                raise MalformedQueueFile("queue file holds a statement that is not a write")
+        return sorted(ops, key=lambda o: o["ts"])
+
+    def _discard(self, path):
+        """Delete a remote file we just wrote but could not verify."""
+        sha = self.sync._existingSha(path)
+        if sha:
+            self.sync.session.delete(self.sync._apiUrl(path), headers=self.sync._headers(), timeout=60,
+                                     json={"message": "Discard unverifiable DB write queue file",
+                                           "sha": sha, "branch": self.sync.branch})
 
     # ---- capture (non-writer) ---------------------------------------------------------------
     def attach(self, conn):
@@ -116,10 +154,22 @@ class SqliteWriteQueue:
                 return False
             ops = [{"ts": time.time_ns(), "sql": s} for s in self._pending]
             name = f"{time.time_ns():020d}-{uuid.uuid4().hex}.enc"
+            path = f"{self.queueDir}/{name}"
+            blob = self._encrypt(ops)
             try:
-                self.sync._putFile(f"{self.queueDir}/{name}", self._encrypt(ops),
-                                   f"DB write queue: {len(ops)} statements")
+                # 1. Sanity check BEFORE upload: the blob must decrypt with this key and hold exactly
+                #    the statements we meant to queue. Otherwise nothing is uploaded and the statements
+                #    stay pending in memory, so a bad file can never reach the writer.
+                if self._decodeOps(blob) != sorted(ops, key=lambda o: o["ts"]):
+                    raise MalformedQueueFile("round trip changed the queued statements")
+                # 2. Upload, then read the file back from GitHub and require identical bytes, so a
+                #    file that GitHub stored differently is removed rather than left for the writer.
+                self.sync._putFile(path, blob, f"DB write queue: {len(ops)} statements")
+                if self.sync._fetchFresh(path) != blob:
+                    self._discard(path)
+                    raise MalformedQueueFile("uploaded queue file does not read back identically")
             except Exception as e:
+                default_logger().warning(f"DB write queue: {len(ops)} statements NOT queued, kept in memory: {e}")
                 default_logger().debug(e, exc_info=True)
                 return False
             self._pending = []
@@ -156,7 +206,16 @@ class SqliteWriteQueue:
             blob = self.sync._fetchFresh(entry["path"])
             if blob is None:
                 continue
-            ops = sorted(self._decrypt(blob), key=lambda o: o["ts"])
+            try:
+                ops = self._decodeOps(blob)
+            except MalformedQueueFile as e:
+                self._quarantine(entry, blob, e)  # can never be applied: move it out of the queue
+                continue
+            except ValueError as e:
+                # Authentication failed: wrong/rotated key or altered bytes. Never move it (a correct key
+                # may still read it); leave it in place, log it, and keep applying the other files.
+                default_logger().error(f"Queue file {entry['name']} cannot be decrypted and was left in place: {e}")
+                continue
             try:
                 conn.execute("BEGIN")
                 for op in ops:
@@ -179,6 +238,19 @@ class SqliteWriteQueue:
             else:
                 default_logger().warning("Queue applied locally but NOT published; queue files kept.")
         return applied
+
+    def _quarantine(self, entry, blob, reason):
+        """Copy an unreadable queue file to the quarantine folder, then remove it from the queue.
+
+        The copy is written first: if that fails, the queue file stays where it is."""
+        default_logger().error(f"Queue file {entry['name']} is malformed ({reason}); moved to {QUARANTINE_DIR}/")
+        try:
+            self.sync._putFile(f"{self.quarantineDir}/{entry['name']}", blob,
+                               "Quarantine malformed DB write queue file")
+        except Exception as e:
+            default_logger().error(f"Could not quarantine {entry['name']}; left in queue: {e}")
+            return
+        self._deleteApplied([entry])
 
     def _deleteApplied(self, entries):
         for e in entries:

@@ -14,6 +14,7 @@ from PKDevTools.classes.SqliteWriteQueue import SqliteWriteQueue, QUEUE_DIR
 from SqliteGitHubSync_test import FakeGitHubRaw, make_db  # reuse the in-memory GitHub fake
 
 QDIR = f"actions-data-download/{QUEUE_DIR}"
+QUEUE_AAD_TEST = b"pkscreener-db-queue:v1"
 
 
 @pytest.fixture(autouse=True)
@@ -158,3 +159,68 @@ def test_bad_statement_is_skipped_without_breaking_other_files(tmp_path, monkeyp
     wconn = open_db(wpath)
     assert SqliteWriteQueue(ws).drain(wconn) == 1
     assert wconn.execute("SELECT name FROM users WHERE id=1").fetchone()[0] == "ok"
+
+
+def test_writer_quarantines_malformed_files_and_applies_the_good_one(tmp_path, monkeypatch):
+    """A corrupt queue file (the PKENC-less / truncated kind seen on the live branch) must not block the writer."""
+    gh = FakeGitHubRaw()
+    seed_writer(tmp_path, gh, monkeypatch)
+    c1, q1 = replica(tmp_path, "j1.db", gh)
+    c1.execute("UPDATE users SET name='ok' WHERE id=1"); c1.commit(); q1.flush()
+    # names sort BEFORE the good file, so the old code would have failed on them first
+    gh.files[f"{QDIR}/00000000000000000001-nomagic.enc"] = b"\xe5\x81\x8b" * 60
+    gh.files[f"{QDIR}/00000000000000000002-trunc.enc"] = b"PKENC\x01>"
+    monkeypatch.setenv("PK_SQLITE_WRITER", "1")
+    wpath = str(tmp_path / "w.db")
+    ws = SqliteGitHubSync(wpath, token="t", session=gh)
+    ws.download()
+    wconn = open_db(wpath)
+    assert SqliteWriteQueue(ws).drain(wconn) == 1
+    assert wconn.execute("SELECT name FROM users WHERE id=1").fetchone()[0] == "ok"
+    quarantined = sorted(k for k in gh.files if k.startswith("actions-data-download/queue-quarantine/"))
+    assert len(quarantined) == 2
+    assert not [k for k in gh.files if k.startswith(QDIR + "/")]  # all three removed from the queue
+
+
+def test_wrong_key_file_is_left_in_queue_not_quarantined(tmp_path, monkeypatch):
+    gh = FakeGitHubRaw()
+    seed_writer(tmp_path, gh, monkeypatch)
+    foreign = PKDataCrypto.encryptBytes(b"x", PKDataCrypto.generateDEK(), aad=QUEUE_AAD_TEST)
+    gh.files[f"{QDIR}/00000000000000000001-other-key.enc"] = foreign
+    monkeypatch.setenv("PK_SQLITE_WRITER", "1")
+    wpath = str(tmp_path / "w.db")
+    ws = SqliteGitHubSync(wpath, token="t", session=gh)
+    ws.download()
+    assert SqliteWriteQueue(ws).drain(open_db(wpath)) == 0
+    assert f"{QDIR}/00000000000000000001-other-key.enc" in gh.files  # kept for a correct key
+    assert not [k for k in gh.files if k.startswith("actions-data-download/queue-quarantine/")]
+
+
+def test_flush_refuses_to_upload_a_blob_that_does_not_round_trip(tmp_path, monkeypatch):
+    gh = FakeGitHubRaw()
+    seed_writer(tmp_path, gh, monkeypatch)
+    conn, q = replica(tmp_path, "r.db", gh)
+    q._pending.append("UPDATE users SET name='x' WHERE id=1")
+    monkeypatch.setattr(q, "_encrypt", lambda ops: b"PKENC\x01" + b"\x00" * 40)  # corrupt output
+    assert q.flush() is False
+    assert q.pendingCount() == 1  # kept in memory, not lost
+    assert not [k for k in gh.files if k.startswith(QDIR + "/")]
+
+
+def test_flush_discards_upload_that_does_not_read_back_identically(tmp_path, monkeypatch):
+    gh = FakeGitHubRaw()
+    seed_writer(tmp_path, gh, monkeypatch)
+    conn, q = replica(tmp_path, "r.db", gh)
+    conn.execute("UPDATE users SET name='y' WHERE id=1"); conn.commit()
+    real_put = gh.put
+
+    def corrupting_put(url, headers=None, json=None, timeout=None):
+        out = real_put(url, headers=headers, json=json, timeout=timeout)
+        path = url.split("/contents/", 1)[1]
+        gh.files[path] = gh.files[path][:-1] + bytes([gh.files[path][-1] ^ 1])  # GitHub stores altered bytes
+        return out
+
+    gh.put = corrupting_put
+    assert q.flush() is False
+    assert q.pendingCount() == 1
+    assert not [k for k in gh.files if k.startswith(QDIR + "/")]  # the unverifiable upload was removed
