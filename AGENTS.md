@@ -81,6 +81,8 @@ When reviewing or modifying code:
 - Prefer minimal correct fixes over large unnecessary rewrites.
 - Explain why a requested fix is wrong if it is wrong.
 - Do not implement a user-requested change if it makes the system worse without warning.
+- Always ensure that the unit tests always succeed running. Note that the code for PKScreener, PKDevTools, PKNSETools, PKBrokers are in the same parent directory and they are kept in sibling directories.
+- When making changes for PKScreener, always ensure all the UI menu options work and provide expected output and none of them should be broken.
 
 Before coding, answer:
 1. Is the user's diagnosis proven?
