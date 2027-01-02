@@ -51,6 +51,7 @@ class SqliteWriteQueue:
         self._inTxn = False
         self._timer = None
         self._hooked = False
+        self.appliedTotal = 0  # statements applied by drain() over this object's lifetime
 
     # ---- paths / crypto -------------------------------------------------------------------
     @property
@@ -232,6 +233,7 @@ class SqliteWriteQueue:
                 continue
             applied += len(ops)
             fresh.append(entry)
+        self.appliedTotal += applied
         if applied or fresh:
             self.sync.conflict = False
             published = self.sync.push("Apply DB write queue")
